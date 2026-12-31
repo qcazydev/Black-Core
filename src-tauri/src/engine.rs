@@ -4,12 +4,13 @@ use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     net::{IpAddr, TcpListener},
     os::windows::{
-        fs::MetadataExt,
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
@@ -22,10 +23,10 @@ use tauri::{Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use windows_sys::Win32::{
-    Storage::FileSystem::GetDriveTypeW,
+    Storage::FileSystem::{GetDriveTypeW, FILE_SHARE_DELETE, FILE_SHARE_READ},
     System::{
         JobObjects::*,
-        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        SystemInformation::{GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::CREATE_NO_WINDOW,
     },
 };
@@ -80,12 +81,48 @@ fn local_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Info {
     size: u64,
+    tensors: u64,
+    split: Option<Split>,
+    arch: String,
     layers: Option<u64>,
     context: Option<u64>,
     kv_bytes: Option<u64>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Split {
+    // GGUF metadata numbers parts from zero, filenames from one.
+    no: u64,
+    count: u64,
+    tensors: u64,
+}
+
+fn split_name(path: &Path) -> Option<(&str, u64, u64)> {
+    let stem = path.file_stem()?.to_str()?;
+    let (left, count) = stem.rsplit_once("-of-")?;
+    let (base, index) = left.rsplit_once('-')?;
+    if base.is_empty()
+        || (index == "00001" && count == "00001")
+        || [count, index]
+            .iter()
+            .any(|s| s.len() != 5 || !s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((base, index.parse().ok()?, count.parse().ok()?))
+}
+fn shard_path(path: &Path, base: &str, index: u64, count: u64) -> PathBuf {
+    path.with_file_name(format!("{base}-{index:05}-of-{count:05}.gguf"))
+}
+fn first_path(path: &Path) -> PathBuf {
+    match split_name(path) {
+        Some((base, index, count)) if (1..=count).contains(&index) => {
+            shard_path(path, base, 1, count)
+        }
+        _ => path.to_owned(),
+    }
 }
 
 // Read the GGUF metadata only. Size limits apply before allocation or seeking,
@@ -138,7 +175,15 @@ impl<R: Read + Seek> Header<R> {
         let mut budget = 4_000_000;
         for _ in 0..fields {
             let key = self.string()?;
-            match self.integer(4)? {
+            let kind = self.integer(4)?;
+            if matches!(
+                key.as_str(),
+                "split.no" | "split.count" | "split.tensors.count"
+            ) && (map.contains_key(&key) || !matches!(kind, 0..=5 | 10 | 11))
+            {
+                return Err("Повреждены метаданные частей GGUF".into());
+            }
+            match kind {
                 8 if key == "general.architecture" => arch = self.string()?,
                 8 => {
                     let n = self.integer(8)?;
@@ -175,19 +220,47 @@ impl<R: Read + Seek> Header<R> {
                 }
             }
         }
+        let split = match (
+            map.get("split.no"),
+            map.get("split.count"),
+            map.get("split.tensors.count"),
+        ) {
+            (None, None, None) => None,
+            (Some(&no), Some(&count), Some(&total))
+                if (1..=65535).contains(&count)
+                    && no < count
+                    && (tensors..=5_000_000).contains(&total)
+                    && total >= count =>
+            {
+                if count == 1 {
+                    if total != tensors {
+                        return Err("Неверное количество тензоров GGUF".into());
+                    }
+                    None
+                } else {
+                    Some(Split {
+                        no,
+                        count,
+                        tensors: total,
+                    })
+                }
+            }
+            _ => {
+                return Err(
+                    "Неверные поля split.no, split.count или split.tensors.count в GGUF".into(),
+                )
+            }
+        };
         if self
             .0
             .stream_position()
             .map_err(io_error)?
             .saturating_add(tensors * 24)
             >= size
-            || arch.is_empty()
+            || (arch.is_empty() && split.is_none_or(|s| s.no == 0))
             || arch == "clip"
         {
             return Err("Неполный файл или неподдерживаемый тип GGUF".into());
-        }
-        if map.get("split.count").copied().unwrap_or(1) > 1 {
-            return Err("Для этой сборки нужна модель в одном файле GGUF".into());
         }
         let value = |key: &str| {
             map.get(&format!("{arch}.{key}"))
@@ -211,11 +284,14 @@ impl<R: Read + Seek> Header<R> {
             layers,
             context: value("context_length"),
             kv_bytes,
+            tensors,
+            split,
+            arch,
         })
     }
 }
 
-fn inspect(path: &Path) -> Result<Info> {
+fn open_gguf(path: &Path, watch: bool) -> Result<(File, fs::Metadata)> {
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
@@ -223,14 +299,166 @@ fn inspect(path: &Path) -> Result<Info> {
         return Err("Выберите локальный файл .gguf".into());
     }
     local_path(path)?;
-    let f = File::open(path).map_err(io_error)?;
+    let mut options = File::options();
+    options.read(true);
+    if watch {
+        // A writer may have already copied a valid header. Reject concurrent
+        // write handles even when the file size was preallocated at the start.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    let f = options.open(path).map_err(|e| {
+        if watch && e.raw_os_error() == Some(32) {
+            "Файл занят. После завершения копирования библиотека обновится автоматически.".into()
+        } else {
+            io_error(e)
+        }
+    })?;
     let meta = f.metadata().map_err(io_error)?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return Err("Неверный размер файла GGUF".into());
     }
-    Header(BufReader::new(f)).metadata(meta.len())
+    Ok((f, meta))
+}
+fn inspect(path: &Path) -> Result<Info> {
+    inspect_uncached(path, false)
+}
+fn inspect_uncached(path: &Path, watch: bool) -> Result<Info> {
+    inspect_using(path, |member| {
+        let (f, meta) = open_gguf(member, watch)?;
+        Header(BufReader::new(f)).metadata(meta.len())
+    })
+}
+fn inspect_using(path: &Path, mut inspect_file: impl FnMut(&Path) -> Result<Info>) -> Result<Info> {
+    // Never use a path stored in an untrusted header. llama.cpp opens sibling
+    // files by their standard names when passed the first part.
+    let Some((base, index, count)) = split_name(path) else {
+        let info = inspect_file(path)?;
+        if info.split.is_some() {
+            return Err(
+                "Восстановите имена частей GGUF в формате модель-00001-of-00002.gguf".into(),
+            );
+        }
+        return Ok(info);
+    };
+    if !(2..=65535).contains(&count)
+        || !(1..=count).contains(&index)
+        || !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+    {
+        return Err("Неверное имя части GGUF".into());
+    }
+    local_path(path)?;
+    let mut read = |number: u64| {
+        let sibling = shard_path(path, base, number, count);
+        inspect_file(&sibling).map_err(|why| {
+            format!("Часть {number} из {count} ({base}-{number:05}-of-{count:05}.gguf). {why}")
+        })
+    };
+    let mut info = read(1)?;
+    let spec = info
+        .split
+        .filter(|s| s.no == 0 && s.count == count)
+        .ok_or("Имя первой части GGUF не соответствует полям split.no и split.count")?;
+    for number in 2..=count {
+        let part = read(number)?;
+        if part.split
+            != Some(Split {
+                no: number - 1,
+                ..spec
+            })
+            || (!part.arch.is_empty() && part.arch != info.arch)
+        {
+            return Err(format!("Часть {number} из {count} не соответствует набору GGUF. Проверьте имена и метаданные частей."));
+        }
+        info.size = info
+            .size
+            .checked_add(part.size)
+            .ok_or("Слишком большой набор GGUF")?;
+        info.tensors = info
+            .tensors
+            .checked_add(part.tensors)
+            .ok_or("Некорректное число тензоров GGUF")?;
+    }
+    if info.tensors != spec.tensors {
+        return Err("Сумма тензоров в частях GGUF не соответствует split.tensors.count".into());
+    }
+    Ok(info)
+}
+
+// Only successful automatic scans populate this process-local cache. Each
+// lookup checks every member with a new handle, including on a cache hit.
+const MAX_WATCH_MODELS: usize = 2048;
+const MAX_CACHED_PARTS: usize = 128;
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: u64,
+    created: u64,
+}
+impl FileStamp {
+    fn new(path: &Path, meta: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_owned(),
+            len: meta.len(),
+            modified: meta.last_write_time(),
+            created: meta.creation_time(),
+        }
+    }
+    fn current(&self) -> bool {
+        open_gguf(&self.path, true).is_ok_and(|(_, meta)| {
+            meta.len() == self.len
+                && meta.last_write_time() == self.modified
+                && meta.creation_time() == self.created
+        })
+    }
+}
+struct WatchEntry {
+    members: Vec<FileStamp>,
+    info: Info,
+}
+static WATCH_CACHE: LazyLock<Mutex<HashMap<PathBuf, Arc<WatchEntry>>>> =
+    LazyLock::new(Default::default);
+
+fn inspect_watched(path: &Path) -> Result<Info> {
+    let key = first_path(path);
+    // Take the Arc in a separate statement so the mutex is released before
+    // any filesystem work, including metadata checks.
+    let cached = lock(&WATCH_CACHE).get(&key).cloned();
+    if let Some(entry) = cached {
+        if entry.members.iter().all(FileStamp::current) {
+            return Ok(entry.info.clone());
+        }
+        lock(&WATCH_CACHE).remove(&key);
+    }
+    let mut members = Vec::new();
+    let info = inspect_using(path, |member| {
+        let (f, meta) = open_gguf(member, true)?;
+        let parsed = Header(BufReader::new(f)).metadata(meta.len())?;
+        if members.len() < MAX_CACHED_PARTS {
+            members.push(FileStamp::new(member, &meta));
+        }
+        Ok(parsed)
+    })?;
+    if members.len() as u64 == info.split.map_or(1, |s| s.count) {
+        let entry = Arc::new(WatchEntry {
+            members,
+            info: info.clone(),
+        });
+        let mut cache = lock(&WATCH_CACHE);
+        if cache.len() >= MAX_WATCH_MODELS {
+            if let Some(old) = cache.keys().next().cloned() {
+                cache.remove(&old);
+            }
+        }
+        cache.insert(key, entry);
+    }
+    Ok(info)
 }
 fn name(path: &Path) -> String {
+    if let Some((base, _, _)) = split_name(path) {
+        return base.replace(',', "_");
+    }
     path.file_stem()
         .unwrap_or_default()
         .to_string_lossy()
@@ -240,7 +468,8 @@ fn describe(path: &Path, info: &Info, ctx: u64) -> Value {
     let overhead = info
         .kv_bytes
         .map(|n| n.saturating_mul(ctx).saturating_add(384 * MIB));
-    json!({"path":path, "name":name(path), "size":info.size,
+    json!({"path":first_path(path), "name":name(path), "size":info.size,
+           "parts":info.split.map_or(1,|s|s.count),"tensors":info.tensors,
            "estimate":info.size.saturating_add(overhead.unwrap_or(384*MIB)),
            "contextMax":info.context, "totalLayers":info.layers.map(|n| n+1)})
 }
@@ -261,8 +490,9 @@ fn scan(dir: PathBuf, input: Value) -> Json {
     let mut models = vec![];
     let mut rejected = vec![];
     let ctx = context(&input);
+    let watch = input["watch"].as_bool().unwrap_or(false);
     if let Ok(path) = model_path(&input) {
-        let info = inspect(&path)?;
+        let info = inspect_uncached(&path, watch)?;
         return Ok(json!({"dir":path.parent(),"models":[describe(&path,&info,ctx)]}));
     }
     let root = match input["dir"].as_str().filter(|s| !s.is_empty()) {
@@ -274,6 +504,7 @@ fn scan(dir: PathBuf, input: Value) -> Json {
     };
     local_path(&root)?;
     let mut pending = vec![(root.clone(), 0)];
+    let mut groups = HashSet::new();
     let mut count = 0;
     while let Some((folder, depth)) = pending.pop() {
         let entries = match fs::read_dir(folder) {
@@ -298,7 +529,17 @@ fn scan(dir: PathBuf, input: Value) -> Json {
                     .extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
             {
-                match inspect(&path) {
+                if split_name(&path).is_some()
+                    && !groups.insert(first_path(&path).to_string_lossy().to_lowercase())
+                {
+                    continue;
+                }
+                let result = if watch {
+                    inspect_watched(&path)
+                } else {
+                    inspect(&path)
+                };
+                match result {
                     Ok(info) => models.push(describe(&path, &info, ctx)),
                     Err(error) if rejected.len() < 100 => {
                         rejected.push(json!({"path":path,"error":error}))
@@ -820,6 +1061,7 @@ async fn load(runtime: PathBuf, input: Value) -> Json {
     .await
     .map_err(|_| "Ошибка чтения заголовка GGUF")?;
     let info = info?;
+    let path = first_path(&path);
     if let (Some(n), Some(max)) = (input["layers"].as_u64(), info.layers) {
         if n > max + 1 && requested != "cpu" {
             return Err(format!("В модели всего {} слоёв с выходным слоем", max + 1));
@@ -1039,6 +1281,9 @@ async fn download(app: &tauri::AppHandle, folder: PathBuf, input: Value) -> Json
     {
         return Err("Укажите прямую ссылку на файл с расширением .gguf".into());
     }
+    if split_name(Path::new(&filename)).is_some() {
+        return Err("Скачайте все части GGUF в одну папку и импортируйте её целиком".into());
+    }
     let sha = input["sha256"]
         .as_str()
         .unwrap_or("")
@@ -1130,12 +1375,39 @@ async fn download(app: &tauri::AppHandle, folder: PathBuf, input: Value) -> Json
     })
     .await
     .map_err(|_| "Не удалось проверить файл GGUF")??;
+    if info.split.is_some() {
+        return Err("Скачайте все части GGUF в одну папку и импортируйте её целиком".into());
+    }
     // On Windows hard_link cannot overwrite an existing destination.
     fs::hard_link(&partial.0, &dest).map_err(io_error)?;
     emit(count);
     let mut result = describe(&dest, &info, context(&input));
     result["sha256"] = json!(actual);
     Ok(result)
+}
+
+fn open_library_folder(dir: PathBuf) -> Json {
+    local_path(dir.parent().ok_or("Недоступна папка приложения")?)?;
+    fs::create_dir_all(&dir).map_err(io_error)?;
+    local_path(&dir)?;
+    if !dir.is_dir() {
+        return Err("Папка моделей недоступна".into());
+    }
+    let mut windows = [0u16; 32768];
+    let n =
+        unsafe { GetSystemWindowsDirectoryW(windows.as_mut_ptr(), windows.len() as u32) } as usize;
+    if n == 0 || n >= windows.len() {
+        return Err("Не удалось определить системную папку Windows".into());
+    }
+    let explorer = PathBuf::from(std::ffi::OsString::from_wide(&windows[..n])).join("explorer.exe");
+    if !explorer.is_absolute() || !explorer.is_file() {
+        return Err("Не найден Проводник Windows".into());
+    }
+    Command::new(explorer)
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("Не удалось открыть папку моделей: {e}"))?;
+    Ok(json!(dir))
 }
 
 pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) -> Json {
@@ -1155,6 +1427,12 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
         "engine.cancel" => {
             cancel_download();
             Ok(Value::Null)
+        }
+        "engine.openFolder" => {
+            let dir = library()?;
+            tokio::task::spawn_blocking(move || open_library_folder(dir))
+                .await
+                .map_err(|_| "Не удалось открыть папку моделей")?
         }
         "engine.scan" => {
             let dir = library()?;
@@ -1250,6 +1528,180 @@ mod tests {
             .contains("Выберите файл GGUF заново"));
     }
 
+    fn shard_bytes(no: u16, count: u16, tensors: u64, total: u32) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(tensors.to_le_bytes());
+        bytes.extend(if no == 0 { 4u64 } else { 3u64 }.to_le_bytes());
+        let mut field = |key: &str, kind: u32, value: &[u8]| {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.extend(kind.to_le_bytes());
+            if kind == 8 {
+                bytes.extend((value.len() as u64).to_le_bytes());
+            }
+            bytes.extend_from_slice(value);
+        };
+        if no == 0 {
+            field("general.architecture", 8, b"test");
+        }
+        field("split.no", 2, &no.to_le_bytes());
+        field("split.count", 2, &count.to_le_bytes());
+        field("split.tensors.count", 5, &total.to_le_bytes());
+        bytes.extend([0; 256]);
+        bytes
+    }
+
+    #[test]
+    fn watch_rechecks_parts_and_excludes_writers() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("watch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("test-00001-of-00002.gguf");
+        let last = folder.join("test-00002-of-00002.gguf");
+        let watch = || {
+            scan(folder.clone(), json!({"watch":true})).unwrap()["models"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let a = shard_bytes(0, 2, 3, 4);
+        let b = shard_bytes(1, 2, 1, 4);
+        fs::write(&first, &a).unwrap();
+        assert!(watch().is_empty());
+        assert!(!lock(&WATCH_CACHE).contains_key(&first));
+        fs::write(&last, &b).unwrap();
+        let initial = watch();
+        assert_eq!(initial.len(), 1);
+        let entry = lock(&WATCH_CACHE)[&first].clone();
+        assert_eq!(watch(), initial);
+        assert!(Arc::ptr_eq(&entry, &lock(&WATCH_CACHE)[&first]));
+        let writer = File::options().write(true).open(&last).unwrap();
+        assert!(scan(folder.clone(), json!({"watch":true,"path":first})).is_err());
+        assert!(watch().is_empty());
+        assert!(!lock(&WATCH_CACHE).contains_key(&first));
+        drop(writer);
+        assert_eq!(watch(), initial);
+
+        // A same-size edit to any member must invalidate the entire group.
+        fs::write(&last, shard_bytes(1, 2, 1, 5)).unwrap();
+        File::options()
+            .write(true)
+            .open(&last)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        assert!(watch().is_empty());
+        fs::write(&last, &b).unwrap();
+        assert_eq!(watch(), initial);
+        let mut larger = b.clone();
+        larger.push(0);
+        fs::write(&last, &larger).unwrap();
+        assert_eq!(watch()[0]["size"], a.len() + larger.len());
+        fs::remove_file(&last).unwrap();
+        assert!(watch().is_empty());
+        assert!(!lock(&WATCH_CACHE).contains_key(&first));
+        fs::remove_file(&first).unwrap();
+
+        let single = folder.join("single-00001-of-00001.gguf");
+        fs::write(&single, shard_bytes(0, 1, 1, 1)).unwrap();
+        assert!(split_name(&single).is_none());
+        let models = watch();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["parts"], 1);
+        assert_eq!(models[0]["path"], json!(single));
+        lock(&WATCH_CACHE).remove(&single);
+        fs::remove_file(&single).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn split_set_is_one_model_and_revalidated() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("shards-{}", Uuid::new_v4()));
+        fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("Модель-A-00001-of-00002.gguf");
+        let second = folder.join("Модель-A-00002-of-00002.gguf");
+        assert_eq!(first_path(&second), first);
+        assert!(split_name(Path::new("x-01-of-02.gguf")).is_none());
+        let a = shard_bytes(0, 2, 3, 4);
+        let b = shard_bytes(1, 2, 1, 4);
+        fs::write(&second, &b).unwrap();
+        assert!(inspect(&second).is_err());
+        let missing = scan(folder.clone(), json!({})).unwrap();
+        assert!(missing["models"].as_array().unwrap().is_empty());
+        assert_eq!(missing["rejected"].as_array().unwrap().len(), 1);
+        fs::write(&first, &a).unwrap();
+        let directory = scan(folder.clone(), json!({})).unwrap();
+        let manual = scan(folder.clone(), json!({"path":second})).unwrap();
+        assert_eq!(directory["models"], manual["models"]);
+        assert_eq!(directory["models"].as_array().unwrap().len(), 1);
+        let model = &directory["models"][0];
+        assert_eq!(model["path"], json!(first));
+        assert_eq!(model["name"], "Модель-A");
+        assert_eq!(model["size"], a.len() + b.len());
+        assert_eq!(model["tensors"], 4);
+        assert_eq!(model["parts"], 2);
+        for invalid in [
+            shard_bytes(0, 2, 1, 4),
+            shard_bytes(1, 3, 1, 4),
+            shard_bytes(1, 2, 2, 4),
+            shard_bytes(1, 2, 1, 5),
+        ] {
+            fs::write(&second, invalid).unwrap();
+            assert!(inspect(&first).is_err());
+        }
+        fs::remove_file(&second).unwrap();
+        assert!(inspect(&first).is_err());
+        fs::remove_file(&first).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires a split model in .local/models, reads metadata only"]
+    fn real_split_inventory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".local/models");
+        let directory = scan(root.clone(), json!({})).unwrap();
+        let sample = directory["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["parts"].as_u64().unwrap() > 1)
+            .expect("Place a complete split GGUF in .local/models");
+        let first = Path::new(sample["path"].as_str().unwrap());
+        let (base, index, count) = split_name(first).unwrap();
+        assert_eq!(index, 1);
+        let second = shard_path(first, base, 2, count);
+        let bytes: u64 = (1..=count)
+            .map(|n| {
+                fs::metadata(shard_path(first, base, n, count))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        let from_part = scan(root.clone(), json!({"path":second})).unwrap();
+        let model = &from_part["models"][0];
+        assert_eq!(model["path"], json!(first));
+        assert_eq!(model["parts"], count);
+        assert_eq!(model["size"], bytes);
+        assert!(model["tensors"].as_u64().unwrap() > 0);
+        let matches = directory["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["path"] == model["path"])
+            .collect::<Vec<_>>();
+        assert_eq!(matches, vec![model]);
+        eprintln!(
+            "GGUF, только метаданные. Импорт через часть 2 и сканирование папки совпадают: {model}"
+        );
+    }
+
     #[test]
     fn metadata_limits_and_memory() {
         let mut bytes = b"GGUF".to_vec();
@@ -1324,7 +1776,16 @@ mod tests {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        for model in models {
+        let include_split = std::env::var("BLACK_CORE_TEST_SPLIT").as_deref() == Ok("1");
+        let eligible: Vec<_> = models
+            .iter()
+            .filter(|model| include_split || model["parts"] == 1)
+            .collect();
+        assert!(
+            !eligible.is_empty(),
+            "Нет одиночных моделей для теста генерации"
+        );
+        for model in eligible {
             for backend in mode.split(',') {
                 let mut opts =
                     json!({"path":model["path"],"context":2048,"threads":6,"backend":backend});

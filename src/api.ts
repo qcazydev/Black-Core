@@ -161,6 +161,8 @@ export type LocalModel = {
   path: string;
   name: string;
   size: number;
+  parts?: number;
+  sourceDir?: string;
   estimate: number;
   contextMax?: number | null;
   totalLayers?: number | null;

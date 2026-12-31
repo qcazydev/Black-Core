@@ -84,6 +84,9 @@ function Add-PackageFile([string]$Source,[string]$Destination) {
 Add-PackageFile 'src-tauri\target\release\black-core.exe' 'black-core.exe'
 Add-PackageFile 'src-tauri\icons\icon.ico' 'icon.ico'
 Add-PackageFile 'README.md' 'README.md'
+foreach ($name in 'mark.svg','native-chat.png','native-library.png','native-import.png','native-comparison.png','native-installed.png') {
+    Add-PackageFile "docs\screens\$name" "docs\screens\$name"
+}
 foreach ($lib in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') {
     if (Test-Path -LiteralPath (Join-Path $root "runtime\cpu\$lib")) {
         Add-PackageFile "runtime\cpu\$lib" $lib

@@ -42,6 +42,6 @@ $hashes=foreach($name in 'BlackCore-Setup-x64.exe','BlackCore-Source.zip'){
     $digest=(Get-FileHash -LiteralPath (Join-Path $root "installer\$name")).Hash
     "$digest  $name"
 }
-$hashes | Set-Content -LiteralPath 'installer/SHA256SUMS.txt' -Encoding ascii
+[IO.File]::WriteAllText((Join-Path $root 'installer/SHA256SUMS.txt'), ($hashes -join "`n") + "`n", [Text.Encoding]::ASCII)
 $hashes
 

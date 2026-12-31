@@ -29,6 +29,15 @@ import {
   type Mode,
 } from "./Chat";
 import { defaults, type DownloadState } from "./Library";
+import {
+  linked,
+  mergeModels,
+  pathKey,
+  scanFolders,
+  syncModels,
+  type LibraryFolders,
+  type Scan,
+} from "./modelLibrary";
 
 export type Page = "chat" | "library" | "connections" | "monitor" | "settings";
 type Settings = {
@@ -71,8 +80,6 @@ const idle: EngineStatus = {
   layers: null,
   progress: null,
 };
-const mergeModels = (old: LocalModel[], items: LocalModel[]) =>
-  Array.from(new Map([...old, ...items].map((m) => [m.path, m])).values());
 const sortAt = <T extends { at: number }>(items: T[]) =>
   items.toSorted((a, b) => b.at - a.at);
 const recovery = (chat: Conversation) => ({
@@ -94,6 +101,16 @@ export function useStudio() {
   const [offline, setOffline] = useState(true);
   const [s, setS] = useState(initial);
   const [engine, setEngine] = useState<EngineStatus>(idle);
+  const [folders, setFolders] = useState<LibraryFolders>({
+    standard: "",
+    dirs: [],
+    problems: [],
+  });
+  const folderList = useRef<string[]>([]);
+  const scanVersion = useRef(0);
+  const scanning = useRef(false);
+  const inUse = useRef<string | null>(null);
+  inUse.current = engine.path;
   const [download, setDownload] = useState<DownloadState>();
   const [chats, setChats] = useState<Record<string, Conversation>>({});
   const [projects, setProjects] = useState<Record<string, Project>>({});
@@ -275,23 +292,74 @@ export function useStudio() {
       warn(e);
     }
   };
+  const refreshFolders = async (force = false) => {
+    if (scanning.current && !force) return;
+    const version = ++scanVersion.current;
+    scanning.current = true;
+    try {
+      const { found, ...next } = await scanFolders(folderList.current);
+      if (version !== scanVersion.current) return;
+      setFolders(next);
+      const { local, hidden } = settings.current;
+      const models = syncModels(local, found, hidden, inUse.current);
+      if (JSON.stringify(local) !== JSON.stringify(models))
+        patch({ local: models });
+      return models;
+    } finally {
+      if (version === scanVersion.current) scanning.current = false;
+    }
+  };
+  const setDirectories = async (dirs: string[]) => {
+    folderList.current = linked(dirs, folders.standard);
+    save("settings", "modelFolders", { dirs: folderList.current });
+    await refreshFolders(true);
+  };
+  const unlinkFolder = (dir: string) => {
+    if (confirm("Отключить автопоиск в этой папке? Файлы останутся на диске."))
+      setDirectories(folderList.current.filter((item) => item !== dir)).catch(
+        warn,
+      );
+  };
+  const importPaths = async (paths: string[], kind?: "model" | "models") => {
+    const dirs: string[] = [];
+    const items: LocalModel[] = [];
+    const failures: string[] = [];
+    const seen = new Set<string>();
+    for (const path of paths) {
+      const file = kind ? kind === "model" : /\.gguf$/i.test(path);
+      const key = pathKey(path).replace(
+        /-\d{5}-of-(\d{5})\.gguf$/,
+        "-00001-of-$1.gguf",
+      );
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const scan = await rpc<Scan>(
+          "engine.scan",
+          file ? { path, watch: true } : { dir: path, watch: true },
+        );
+        if (!file) dirs.push(scan.dir);
+        for (const m of scan.models)
+          items.push(file ? m : { ...m, sourceDir: scan.dir });
+      } catch (e) {
+        failures.push(String(e));
+      }
+    }
+    if (items.length) {
+      const keys = new Set(items.map((m) => pathKey(m.path)));
+      patch({
+        local: mergeModels(settings.current.local, items),
+        active: items[0].path,
+        hidden: settings.current.hidden.filter((k) => !keys.has(pathKey(k))),
+      });
+    }
+    if (dirs.length) await setDirectories([...folderList.current, ...dirs]);
+    if (failures.length) warn(failures[0]);
+  };
   const importModels = async (kind: "model" | "models") => {
     try {
       const path = await rpc<string>("pick", { kind });
-      if (!path) return;
-      const result = await rpc<{ models: LocalModel[] }>(
-        "engine.scan",
-        kind === "model" ? { path } : { dir: path },
-      );
-      if (!result.models.length)
-        throw Error("В этой папке не найдены подходящие файлы GGUF.");
-      patch({
-        local: mergeModels(settings.current.local, result.models),
-        active: result.models[0].path,
-        hidden: settings.current.hidden.filter(
-          (k) => !result.models.some((m) => m.path === k),
-        ),
-      });
+      if (path) await importPaths([path], kind);
     } catch (e) {
       warn(e);
     }
@@ -375,15 +443,12 @@ export function useStudio() {
       setOffline(db.offline);
       settings.current = prefs;
       setS(prefs);
-      setLoaded(true);
+      folderList.current = linked(db.settings.modelFolders?.dirs || [], "");
       if (!db.settings.main) save("settings", "main", prefs);
+      setLoaded(true);
       const saved = await rpc<Hardware[]>("db.samples", { limit: 300 });
       setSamples((prev) => [...saved, ...prev].slice(-300));
-      const disk = await rpc<{ models: LocalModel[] }>("engine.scan");
-      const local = mergeModels(settings.current.local, disk.models).filter(
-        (m) => !settings.current.hidden.includes(m.path),
-      );
-      if (local.length) patch({ local });
+      const local = (await refreshFolders(true)) || settings.current.local;
       for (const p of ["lmstudio", "ollama"] as const) {
         const cfg = prefs.configs[p];
         if (!cloud(cfg)) discover(cfg).catch(() => {});
@@ -393,6 +458,29 @@ export function useStudio() {
         await loadEngine(m);
     })().catch(warn);
   }, []);
+  useEffect(() => {
+    if (!loaded) return;
+    const updateLibrary = () => {
+      refreshFolders().catch(warn);
+    };
+    if (page === "library") updateLibrary();
+    const id = setInterval(updateLibrary, page === "library" ? 3500 : 15000);
+    window.addEventListener("focus", updateLibrary);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener("focus", updateLibrary);
+    };
+  }, [loaded, page]);
+  useEffect(() => {
+    if (!loaded || page !== "library") return;
+    const off = getCurrentWindow().onDragDropEvent(({ payload }) => {
+      if (payload.type === "drop" && payload.paths.length)
+        importPaths(payload.paths).catch(warn);
+    });
+    return () => {
+      off.then((stop) => stop());
+    };
+  }, [loaded, page, folders.standard]);
   useEffect(() => {
     if (!loaded) return;
     let mounted = true,
@@ -711,6 +799,8 @@ export function useStudio() {
     draft,
     reviewed,
     importModels,
+    folders,
+    unlinkFolder,
     startDownload,
     loadEngine,
     unload,

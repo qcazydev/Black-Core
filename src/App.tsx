@@ -343,7 +343,7 @@ function Sidebar({
         <Settings2 />
         Настройки
         <span className="fill" />
-        <span className="mono">1.0.0</span>
+        <span className="mono">1.0.1</span>
       </button>
     </aside>
   );
@@ -453,7 +453,7 @@ function Preferences({ a }: { a: Studio }) {
         <ChevronRight />
       </button>
       <h3>О приложении</h3>
-      <p>Black Core 1.0.0 · Windows x64 · llama.cpp</p>
+      <p>Black Core 1.0.1 · Windows x64 · llama.cpp</p>
       <p>
         История, вложения и настройки хранятся на компьютере в SQLite. Ключи API
         сохраняются отдельно в диспетчере учётных данных Windows. Измерения
@@ -756,6 +756,8 @@ function App() {
             {a.page === "library" && (
               <Library
                 models={s.local}
+                folders={a.folders}
+                unlinkFolder={a.unlinkFolder}
                 active={s.active}
                 profiles={s.profiles}
                 engine={engine}

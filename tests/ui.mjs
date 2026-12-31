@@ -30,6 +30,19 @@ try {
       callbacks = {},
       events = {},
       db = { chat: {}, project: {}, run: {}, settings: {}, offline: true };
+    const folder = {
+      dir: "C:\\test",
+      settings: db.settings,
+      scans: 0,
+      watched: 0,
+      imports: 0,
+      drop: (paths) =>
+        events["tauri://drag-drop"]({
+          payload: { paths, position: { x: 200, y: 200 } },
+        }),
+      models: [],
+    };
+    window.__modelFolderFixture = folder;
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
     window.__TAURI_INTERNALS__ = {
       metadata: {
@@ -62,8 +75,47 @@ try {
             return { at: Date.now() };
           case "engine.status":
             return { state: "idle", log: [] };
+          case "pick":
+            if (data.kind === "models") return folder.dir;
+            throw Error("Unexpected picker: " + data.kind);
           case "engine.scan":
-            return { models: [] };
+            if (data.path) {
+              folder.imports++;
+              return {
+                dir: "C:\\drop",
+                models: [
+                  {
+                    name: "Dropped",
+                    path: "C:\\drop\\Dropped-00001-of-00002.gguf",
+                    parts: 2,
+                    size: 1024 ** 3,
+                    estimate: 2 * 1024 ** 3,
+                  },
+                ],
+              };
+            }
+            if (!data?.dir) return { dir: "C:\\library", models: [] };
+            if (data.dir !== folder.dir)
+              throw Error("Unexpected model folder: " + data.dir);
+            folder.scans++;
+            if (data.watch === true) folder.watched++;
+            return {
+              dir: folder.dir,
+              models: data.watch === true ? structuredClone(folder.models) : [],
+              rejected: [],
+            };
+          case "engine.estimate":
+            return {
+              ram: 1024 ** 3,
+              vram: 0,
+              freeRam: 8 * 1024 ** 3,
+              freeVram: 4 * 1024 ** 3,
+              kv: 128 * 1024 ** 2,
+              contextMax: 8192,
+              totalLayers: 16,
+              layers: 0,
+              warning: null,
+            };
           case "ai.key":
             return { hasKey: false };
           case "ai.models":
@@ -104,6 +156,70 @@ try {
   const button = (name) => page.getByRole("button", { name, exact: true });
   await page.locator(".nav button").nth(0).click();
   await shot("library");
+  await button("Папка").click();
+  await page.waitForFunction(() => {
+    const f = window.__modelFolderFixture;
+    return f.scans > 0 && f.settings.modelFolders?.dirs?.includes(f.dir);
+  });
+  const libraryRows = page.locator(".liblist .item");
+  assert.equal(await libraryRows.count(), 0);
+  const refreshFolder = async (present) => {
+    const previous = await page.evaluate((present) => {
+      const f = window.__modelFolderFixture;
+      const previous = f.watched;
+      f.models = present
+        ? [
+            {
+              path: f.dir + "\\Fixture-00001-of-00002.gguf",
+              name: "Fixture",
+              parts: 2,
+              size: 512 * 1024 ** 2,
+              estimate: 1024 ** 3,
+              contextMax: 8192,
+              totalLayers: 16,
+            },
+          ]
+        : [];
+      window.dispatchEvent(new Event("focus"));
+      return previous;
+    }, present);
+    await page.waitForFunction(
+      (count) => window.__modelFolderFixture.watched > count,
+      previous,
+      { timeout: 2000 }, // The 3.5 s polling interval must not mask a missing focus handler.
+    );
+  };
+  await refreshFolder(true);
+  const splitInfo = page.getByText("Файлов GGUF в наборе — 2");
+  await splitInfo.waitFor();
+  assert.equal(await libraryRows.count(), 1);
+  assert.equal(await libraryRows.locator(".ell").innerText(), "Fixture");
+  await refreshFolder(false);
+  await splitInfo.waitFor({ state: "detached" });
+  await libraryRows.waitFor({ state: "detached" });
+  assert.deepEqual(
+    await page.evaluate(
+      () => window.__modelFolderFixture.settings.modelFolders.dirs,
+    ),
+    ["C:\\test"],
+  );
+  console.log(
+    "PASS. Empty model folder saved, split GGUF added and removed on focus.",
+  );
+  await page.evaluate(() =>
+    window.__modelFolderFixture.drop([
+      "C:\\drop\\Dropped-00002-of-00002.gguf",
+      "C:\\drop\\Dropped-00001-of-00002.gguf",
+    ]),
+  );
+  await libraryRows.waitFor();
+  assert.equal(await libraryRows.count(), 1);
+  assert.equal(await libraryRows.locator(".ell").innerText(), "Dropped");
+  assert.equal(
+    await page.evaluate(() => window.__modelFolderFixture.imports),
+    1,
+  );
+  console.log("PASS. Dropping both parts in reverse order imports just once.");
   await page.locator(".nav button").nth(1).click();
   await shot("connections");
   await page.locator(".nav button").nth(2).click();

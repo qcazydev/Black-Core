@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { LibraryFolders } from "./modelLibrary";
 import {
   FolderOpen,
   HardDrive,
@@ -11,7 +12,7 @@ import {
   TriangleAlert,
   Cpu,
   ArrowUpRight,
-  FolderSearch,
+  FolderPlus,
 } from "lucide-react";
 import {
   type EngineStatus,
@@ -40,6 +41,8 @@ type Estimate = {
 };
 type Props = {
   models: LocalModel[];
+  folders: LibraryFolders;
+  unlinkFolder: (dir: string) => void;
   engine: EngineStatus;
   active: string;
   profiles: Record<string, Tuning>;
@@ -147,8 +150,11 @@ export default function Library(p: Props) {
           <p>Встроенный движок llama.cpp · Файлы GGUF</p>
         </div>
         <div className="row">
-          <button onClick={() => p.add("models")}>
-            <FolderOpen />
+          <button
+            onClick={() => p.add("models")}
+            title="Подключить папку для автопоиска моделей"
+          >
+            <FolderPlus />
             Папка
           </button>
           <button onClick={() => p.add("model")}>
@@ -161,6 +167,41 @@ export default function Library(p: Props) {
           </button>
         </div>
       </header>
+      <section className="folder-watch">
+        <div className="row spread">
+          <div>
+            <strong>Автопоиск моделей</strong>
+            <p>Положите GGUF в папку моделей или перетащите файлы сюда.</p>
+          </div>
+          <button
+            onClick={() => rpc("engine.openFolder").catch(p.onError)}
+            title={p.folders.standard}
+          >
+            <FolderOpen />
+            Открыть папку моделей
+          </button>
+        </div>
+        <details>
+          <summary>Подключённые папки · {p.folders.dirs.length + 1}</summary>
+          <div className="path">{p.folders.standard}</div>
+          {p.folders.dirs.map((dir) => (
+            <div className="row spread" key={dir}>
+              <span className="path">{dir}</span>
+              <button className="small" onClick={() => p.unlinkFolder(dir)}>
+                Отключить
+              </button>
+            </div>
+          ))}
+        </details>
+        {p.folders.problems.length > 0 && (
+          <details className="scan-errors">
+            <summary>Не удалось добавить · {p.folders.problems.length}</summary>
+            {p.folders.problems.map((issue, i) => (
+              <p key={i}>{issue}</p>
+            ))}
+          </details>
+        )}
+      </section>
       {dl && (
         <div className="progressline">
           <div className="row spread">
@@ -183,8 +224,8 @@ export default function Library(p: Props) {
         <section className="download">
           <h2>{model ? "Скачать модель" : "Добавьте первую модель"}</h2>
           <p>
-            Импортируйте готовый файл или скачайте модель. После загрузки она
-            работает без интернета.
+            Нажмите «Файл», чтобы открыть GGUF с диска. Если модель разделена на
+            части, оставьте их в одной папке и выберите первую часть.
           </p>
           {p.offline && (
             <div className="row spread warnbox">
@@ -260,6 +301,7 @@ export default function Library(p: Props) {
                   <span className="ell">{m.name}</span>
                   <small>
                     {gib(m.size)}{" "}
+                    {(m.parts ?? 1) > 1 && `· Файлов: ${m.parts} `}
                     {e.path === m.path && e.state === "ready" && "· В памяти"}
                   </small>
                 </button>
@@ -273,10 +315,6 @@ export default function Library(p: Props) {
                 </button>
               </div>
             ))}
-            <button className="quiet" onClick={() => p.add("models")}>
-              <FolderSearch />
-              Поиск в папке
-            </button>
           </div>
           <div className="libopts">
             <div className="row spread">
@@ -289,6 +327,12 @@ export default function Library(p: Props) {
               )}
             </div>
             <small className="path">{model.path}</small>
+            {(model.parts ?? 1) > 1 && (
+              <small>
+                Файлов GGUF в наборе — {model.parts}. Все части загрузятся
+                вместе.
+              </small>
+            )}
             <h3>Вычисления</h3>
             <div className="segment">
               {(["auto", "cuda", "cpu"] as const).map((b, i) => (

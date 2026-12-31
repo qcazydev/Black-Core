@@ -1085,9 +1085,33 @@ main {
 .item button.icon:focus {
   opacity: 1;
 }
-.liblist .quiet {
-  margin: 6px 0;
+.folder-watch {
+  display: grid;
+  gap: 5px;
+  padding: 15px 0;
+  border-bottom: 1px solid var(--line);
+}
+.folder-watch > .row {
+  flex-wrap: wrap;
+}
+.folder-watch p,
+.folder-watch details {
   font-size: 13px;
+  color: #999;
+  overflow-wrap: anywhere;
+}
+.folder-watch summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.folder-watch details > div {
+  padding-top: 6px;
+}
+.folder-watch .scan-errors summary {
+  color: #e3b976;
+}
+.liblist .item small {
+  white-space: normal;
 }
 .libopts {
   padding-left: clamp(16px, 3vw, 40px);
