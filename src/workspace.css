@@ -1,0 +1,454 @@
+.ws-panel,
+.ws-modal {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  color: #e8e8e8;
+  background: #101010;
+  font:
+    13px/1.45 "Segoe UI Variable",
+    "Segoe UI",
+    sans-serif;
+}
+.ws-panel {
+  flex: 1;
+  height: 100%;
+  overflow: hidden;
+}
+.ws-panel *,
+.ws-modal * {
+  box-sizing: border-box;
+}
+.ws-panel button,
+.ws-modal button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  gap: 7px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: #b3b3b3;
+  font: inherit;
+  cursor: pointer;
+}
+.ws-panel svg,
+.ws-modal svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.75;
+}
+.ws-panel button:hover:not(:disabled),
+.ws-modal button:hover:not(:disabled) {
+  background: #202020;
+  color: #e8e8e8;
+}
+.ws-modal button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.ws-panel :focus-visible,
+.ws-modal :focus-visible {
+  outline: 1px solid #939393;
+  outline-offset: -1px;
+}
+.ws-panel button.ws-primary,
+.ws-modal button.ws-primary {
+  color: #101010;
+  background: #e8e8e8;
+  font-weight: 600;
+  padding: 7px 12px;
+}
+.ws-panel button.ws-primary:hover:not(:disabled),
+.ws-modal button.ws-primary:hover:not(:disabled) {
+  background: #fff;
+  color: #080808;
+}
+.ws-modal button.ws-danger {
+  background: #3b1b1b;
+  border-color: #873d3d;
+  color: #ffd2d2;
+}
+.ws-modal button.ws-danger:hover:not(:disabled) {
+  background: #552626;
+}
+.ws-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 9px 10px 6px;
+  min-width: 0;
+}
+.ws-panel .ws-folder {
+  flex: 1;
+  justify-content: flex-start;
+  color: #e8e8e8;
+  font-weight: 600;
+  padding-left: 4px;
+}
+.ws-folder span,
+.ws-entry span,
+.ws-bar strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ws-tabs {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 15px;
+  border-bottom: 1px solid #252525;
+  margin-bottom: 10px;
+}
+.ws-tabs button {
+  padding: 8px 0;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  color: #979797;
+  font-size: 12px;
+}
+.ws-tabs button[aria-pressed="true"] {
+  border-bottom-color: #e8e8e8;
+  color: #e8e8e8;
+}
+.ws-tabs button:hover:not(:disabled) {
+  color: #e8e8e8;
+  background: none;
+}
+.ws-tabs b {
+  font-weight: 500;
+  color: #e8e8e8;
+  font-size: 11px;
+  background: #303030;
+  padding: 0 5px;
+  border-radius: 3px;
+}
+.ws-search {
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 6px;
+  margin: 0 12px 8px;
+  background: #161616;
+  border: 1px solid #252525;
+  border-radius: 3px;
+  color: #888;
+}
+.ws-search input {
+  width: 100%;
+  min-width: 0;
+  color: #e8e8e8;
+  font: inherit;
+  font-size: 12px;
+  background: none;
+  border: none;
+  padding: 7px 0;
+}
+.ws-search input:focus-visible {
+  outline: none;
+}
+.ws-search:focus-within {
+  border-color: #656565;
+}
+.ws-search button {
+  padding: 2px;
+}
+.ws-scroll {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  padding-bottom: 12px;
+}
+.ws-tree .ws-entry {
+  width: 100%;
+  padding: 4px 12px;
+  justify-content: flex-start;
+  border: 0;
+  border-radius: 0;
+  color: #ccc;
+  text-align: left;
+}
+.ws-entry svg {
+  color: #888;
+}
+.ws-entry svg:first-child,
+.ws-entry i {
+  width: 11px;
+  flex: none;
+}
+.ws-panel small {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-size: 11px;
+  color: #959595;
+}
+.ws-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 32px 18px;
+  gap: 8px;
+  margin: auto 0;
+}
+.ws-empty strong {
+  font-size: 14px;
+  font-weight: 500;
+}
+.ws-empty svg {
+  width: 26px;
+  height: 26px;
+  color: #999;
+  margin: 0 0 5px;
+}
+.ws-empty p {
+  font-size: 13px;
+  color: #999;
+  margin: 0 0 7px;
+  max-width: 235px;
+  line-height: 1.55;
+}
+.ws-panel button.ws-terminal {
+  justify-content: flex-start;
+  margin-top: auto;
+  padding: 12px 15px;
+  border-radius: 0;
+  border-top: 1px solid #252525;
+}
+.ws-terminal svg:last-child {
+  margin-left: auto;
+  color: #888;
+}
+.ws-record,
+.ws-panel .ws-proposal {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid #252525;
+  text-align: left;
+}
+.ws-proposal-row {
+  display: flex;
+  align-items: center;
+  padding-right: 7px;
+  border-bottom: 1px solid #252525;
+}
+.ws-panel .ws-proposal-row .ws-proposal {
+  flex: 1;
+  border-bottom: 0;
+  padding-right: 7px;
+}
+.ws-record span,
+.ws-proposal span {
+  flex: 1;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ws-record button {
+  flex: none;
+}
+.ws-record small {
+  margin-bottom: 3px;
+}
+.ws-proposal small {
+  margin-top: 3px;
+}
+.ws-note {
+  margin: 4px 14px 12px;
+  color: #999;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.ws-note.ws-error {
+  color: #f59898;
+}
+.ws-note.ws-success {
+  display: flex;
+  gap: 5px;
+  color: #92c3a2;
+}
+
+.ws-modal {
+  margin: auto;
+  padding: 0;
+  position: fixed;
+  inset: 0;
+  width: min(940px, 94vw);
+  height: min(730px, 89vh);
+  background: #101010;
+  border: 1px solid #353535;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.ws-modal:not([open]) {
+  display: none;
+}
+.ws-modal::backdrop {
+  background: #000a;
+}
+.ws-modal:has(.ws-form) {
+  width: min(490px, 90vw);
+  height: auto;
+}
+.ws-modal .ws-bar {
+  padding: 10px 14px 10px 20px;
+  border-bottom: 1px solid #252525;
+}
+.ws-modal .ws-bar strong {
+  font-weight: 600;
+  margin-right: auto;
+}
+.ws-modal .ws-note {
+  padding: 10px 6px 0;
+}
+.ws-modal .ws-form {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+.ws-modal .ws-form label {
+  width: 100%;
+  display: grid;
+  gap: 8px;
+}
+.ws-modal .ws-form strong {
+  max-width: 100%;
+}
+.ws-modal input,
+.ws-modal select {
+  display: block;
+  border: 1px solid #303030;
+  border-radius: 3px;
+  padding: 8px 11px;
+  background: #161616;
+  color: #e8e8e8;
+  font: inherit;
+}
+.ws-modal .ws-form .ws-controls {
+  margin-left: auto;
+  padding: 0;
+}
+.ws-modal .ws-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 11px 16px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ws-modal .ws-controls button:not(.ws-primary, .ws-danger) {
+  border-color: #303030;
+}
+.ws-modal .ws-html,
+.ws-modal .ws-preview,
+.ws-modal .ws-code {
+  margin: 0;
+  min-height: 0;
+  flex: 1;
+  width: 100%;
+  background: #080808;
+  overflow: auto;
+  border: 0;
+}
+.ws-modal .ws-html {
+  background: white;
+  color-scheme: light;
+}
+.ws-modal .ws-preview {
+  padding: 16px 30px;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.6;
+}
+.ws-modal .ws-preview table {
+  border-collapse: collapse;
+}
+.ws-modal .ws-preview th,
+.ws-modal .ws-preview td {
+  padding: 7px 10px;
+  border: 1px solid #343434;
+}
+.ws-modal .ws-code {
+  font:
+    13px/1.6 "JetBrains Mono",
+    Consolas,
+    monospace;
+  color: #e8e8e8;
+  padding: 16px 20px;
+  tab-size: 4;
+  resize: none;
+  white-space: pre;
+}
+.ws-modal .ws-code code {
+  font: inherit;
+  padding: 0;
+  background: none;
+  overflow: visible;
+}
+.ws-modal .ws-code.ws-diff {
+  padding: 10px 0;
+}
+.ws-modal .ws-diff code {
+  display: block;
+  min-width: 100%;
+  width: max-content;
+  padding: 0 14px;
+}
+.ws-modal .ws-delta {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 16px;
+}
+.ws-modal .ws-added {
+  color: #a1cfac;
+}
+.ws-modal .ws-removed {
+  color: #f29999;
+}
+.ws-modal .ws-diff .ws-added {
+  background: #102118;
+}
+.ws-modal .ws-diff .ws-removed {
+  background: #281515;
+}
+.ws-terminal-controls {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px 16px;
+  align-items: center;
+  padding: 14px 20px;
+}
+.ws-terminal-controls select {
+  grid-column: 1;
+  min-width: 0;
+}
+.ws-terminal-controls span,
+.ws-terminal-controls p {
+  grid-column: 1/-1;
+  color: #aaa;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ws-terminal-controls p {
+  font-size: 12px;
+}
+.ws-terminal-controls button {
+  grid-column: 2;
+  grid-row: 2;
+}

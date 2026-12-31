@@ -1,0 +1,402 @@
+use super::{discovery, field, network_error, requests, stats::Stats, JsonResult, Method, Server};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+const MAX_EVENT: usize = 8 * 1024 * 1024;
+const MAX_STREAM: usize = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingTool {
+    name: String,
+    args: String,
+}
+
+impl PendingTool {
+    fn proposal(self) -> JsonResult {
+        if self.name != "propose_edit" {
+            return Err("Модель вызвала неизвестный инструмент. Изменения не применены.".into());
+        }
+        let args: Value = serde_json::from_str(&self.args)
+            .map_err(|_| "Модель прислала неполное описание изменения. Повторите запрос.")?;
+        let path = field(&args, "path");
+        let content = args["content"]
+            .as_str()
+            .ok_or("Не указано содержимое файла.")?;
+        let delete = args["delete"]
+            .as_bool()
+            .ok_or("Не указано действие с файлом.")?;
+        // The workspace service performs authoritative filesystem checks before preview/write.
+        if path.is_empty()
+            || path.contains(':')
+            || path.chars().any(char::is_control)
+            || path
+                .split(['\\', '/'])
+                .any(|s| matches!(s, "" | ".." | "."))
+            || content.contains('\0')
+            || (delete && !content.is_empty())
+        {
+            return Err("Модель предложила недопустимое изменение файла.".into());
+        }
+        Ok(json!({"path":path,"content":content,"delete":delete}))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Generation {
+    stats: Stats,
+    text: String,
+    reasoning: String,
+    tools: BTreeMap<u64, PendingTool>,
+    done: bool,
+    finish_reason: bool,
+    truncated: bool,
+}
+
+impl Generation {
+    fn tool(&mut self, index: u64, call: &Value) {
+        self.stats.first_token();
+        let tool = self.tools.entry(index).or_default();
+        if let Some(name) = call["name"].as_str() {
+            tool.name.push_str(name);
+        }
+        let args = call
+            .get("arguments")
+            .or_else(|| call.get("args"))
+            .unwrap_or(&Value::Null);
+        if let Some(text) = args.as_str() {
+            tool.args.push_str(text);
+        } else if args.is_object() {
+            tool.args = args.to_string();
+        }
+    }
+
+    fn stop_reason(&mut self, reason: &str) -> Result<(), String> {
+        match reason {
+            "length" | "max_tokens" | "MAX_TOKENS" => self.truncated = true,
+            "content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "RECITATION" => {
+                return Err("Провайдер остановил ответ из-за ограничений содержимого.".into())
+            }
+            "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
+                return Err("Модель вернула некорректный вызов инструмента.".into())
+            }
+            "" => return Ok(()),
+            _ => {}
+        }
+        self.finish_reason = true;
+        Ok(())
+    }
+
+    fn event(
+        &mut self,
+        server: &Server,
+        data: &Value,
+        bytes: &[u8],
+        emit: &impl Fn(Value),
+    ) -> Result<(), String> {
+        if bytes == b"[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let v: Value = serde_json::from_slice(bytes)
+            .map_err(|_| "Неверный формат потока. Нужен SSE или потоковый API Ollama.")?;
+        let kind = field(&v, "type");
+        if !v["error"].is_null() || matches!(kind, "error" | "response.failed") {
+            return Err(server.error(0, v.get("response").unwrap_or(&v)));
+        }
+        let p = server.provider.as_str();
+        self.stats.update(p, &v);
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let index = v["index"].as_u64().unwrap_or(0);
+        match p {
+            "ollama" => {
+                let msg = &v["message"];
+                text.push_str(msg["content"].as_str().unwrap_or_default());
+                reasoning.push_str(msg["thinking"].as_str().unwrap_or_default());
+                if let Some(calls) = msg["tool_calls"].as_array() {
+                    for call in calls {
+                        self.tool(self.tools.len() as u64, &call["function"]);
+                    }
+                }
+                self.stop_reason(field(&v, "done_reason"))?;
+                self.done = v["done"] == true;
+            }
+            "anthropic" => match kind {
+                "content_block_start" => {
+                    let block = &v["content_block"];
+                    match field(block, "type") {
+                        "tool_use" => {
+                            self.tool(index, block);
+                            if block["input"].as_object().is_some_and(|o| !o.is_empty()) {
+                                self.tools.get_mut(&index).unwrap().args =
+                                    block["input"].to_string();
+                            }
+                        }
+                        "text" => text.push_str(block["text"].as_str().unwrap_or_default()),
+                        _ => {}
+                    }
+                }
+                "content_block_delta" => {
+                    let delta = &v["delta"];
+                    match field(delta, "type") {
+                        "text_delta" => text.push_str(delta["text"].as_str().unwrap_or_default()),
+                        "thinking_delta" => {
+                            reasoning.push_str(delta["thinking"].as_str().unwrap_or_default())
+                        }
+                        "input_json_delta" => {
+                            self.tools
+                                .entry(index)
+                                .or_default()
+                                .args
+                                .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                        }
+                        _ => {}
+                    }
+                }
+                "message_delta" => self.stop_reason(field(&v["delta"], "stop_reason"))?,
+                "message_stop" => self.done = true,
+                _ => {}
+            },
+            "openai" => match kind {
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    text.push_str(v["delta"].as_str().unwrap_or_default());
+                }
+                "response.reasoning_summary_text.delta" => {
+                    reasoning.push_str(v["delta"].as_str().unwrap_or_default());
+                }
+                "response.output_item.done" if v["item"]["type"] == "function_call" => {
+                    self.tool(v["output_index"].as_u64().unwrap_or(0), &v["item"]);
+                }
+                "response.completed" => {
+                    // Some gateways omit output_item.done but provide the complete final output.
+                    if self.tools.is_empty() {
+                        if let Some(items) = v["response"]["output"].as_array() {
+                            for item in items.iter().filter(|m| m["type"] == "function_call") {
+                                self.tool(self.tools.len() as u64, item);
+                            }
+                        }
+                    }
+                    self.done = true;
+                }
+                "response.incomplete" => {
+                    self.truncated = true;
+                    self.done = true;
+                }
+                _ => {}
+            },
+            "gemini" => {
+                if !v["promptFeedback"]["blockReason"].is_null() {
+                    return Err("Gemini отклонил запрос из-за ограничений содержимого.".into());
+                }
+                let candidate = &v["candidates"][0];
+                if let Some(parts) = candidate["content"]["parts"].as_array() {
+                    for part in parts {
+                        if let Some(s) = part["text"].as_str() {
+                            if part["thought"] == true {
+                                reasoning.push_str(s);
+                            } else {
+                                text.push_str(s);
+                            }
+                        }
+                        if let Some(call) = part.get("functionCall") {
+                            self.tool(self.tools.len() as u64, call);
+                        }
+                    }
+                }
+                self.stop_reason(field(candidate, "finishReason"))?;
+            }
+            _ => {
+                let choice = &v["choices"][0];
+                let delta = &choice["delta"];
+                text.push_str(
+                    delta["content"]
+                        .as_str()
+                        .or_else(|| delta["refusal"].as_str())
+                        .unwrap_or_default(),
+                );
+                reasoning.push_str(
+                    delta["reasoning_content"]
+                        .as_str()
+                        .or_else(|| delta["reasoning"].as_str())
+                        .unwrap_or_default(),
+                );
+                if let Some(calls) = delta["tool_calls"].as_array() {
+                    for (n, call) in calls.iter().enumerate() {
+                        self.tool(
+                            call["index"].as_u64().unwrap_or(n as u64),
+                            &call["function"],
+                        );
+                    }
+                }
+                self.stop_reason(field(choice, "finish_reason"))?;
+            }
+        }
+        if !self.tools.is_empty() && data["tools"] != true {
+            return Err("Модель запросила отключённый инструмент.".into());
+        }
+        if !text.is_empty() || !reasoning.is_empty() {
+            self.stats.first_token();
+            self.text.push_str(&text);
+            self.reasoning.push_str(&reasoning);
+            emit(self.stats.delta(field(data, "id"), &text, &reasoning));
+        }
+        Ok(())
+    }
+
+    pub fn finish(self, data: &Value, cancelled: bool) -> JsonResult {
+        if !cancelled && !self.done && !self.finish_reason {
+            return Err("Соединение прервалось до завершения генерации.".into());
+        }
+        let edits = if cancelled || self.truncated {
+            vec![]
+        } else {
+            self.tools
+                .into_values()
+                .map(PendingTool::proposal)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if !cancelled && self.text.is_empty() && edits.is_empty() && self.reasoning.is_empty() {
+            return Err("Модель завершила генерацию без ответа. Проверьте лимит токенов.".into());
+        }
+        Ok(
+            json!({"text":self.text,"reasoning":self.reasoning,"cancelled":cancelled,
+            "truncated":self.truncated,"edits":edits,"stats":self.stats.finish(data)}),
+        )
+    }
+}
+
+// Keep raw bytes until a complete event arrives. UTF-8 characters, JSON escapes and SSE
+// delimiters can all straddle HTTP chunks. An SSE event may contain several data lines.
+#[derive(Default)]
+struct Framer {
+    line: Vec<u8>,
+    event: Vec<u8>,
+    received: usize,
+}
+impl Framer {
+    fn push(
+        &mut self,
+        bytes: &[u8],
+        ndjson: bool,
+        mut consume: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.received += bytes.len();
+        if self.received > MAX_STREAM {
+            return Err("Превышен размер потока ответа.".into());
+        }
+        for segment in bytes.split_inclusive(|c| *c == b'\n') {
+            self.line.extend_from_slice(segment);
+            if self.line.len() + self.event.len() > MAX_EVENT {
+                return Err("Слишком большой фрагмент ответа сервера.".into());
+            }
+            if !self.line.ends_with(b"\n") {
+                continue;
+            }
+            let line = self.line.trim_ascii();
+            if ndjson && !line.is_empty() {
+                consume(line)?;
+            } else if line.is_empty() && !self.event.is_empty() {
+                consume(&self.event)?;
+                self.event.clear();
+            } else if let Some(payload) = line.strip_prefix(b"data:") {
+                if !self.event.is_empty() {
+                    self.event.push(b'\n');
+                }
+                self.event.extend_from_slice(payload.trim_ascii());
+            }
+            self.line.clear();
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn generate(
+    server: &Server,
+    data: &Value,
+    state: &mut Generation,
+    emit: impl Fn(Value),
+) -> Result<(), String> {
+    let provider = server.provider.as_str();
+    let model = field(data, "model");
+    let path = requests::path(provider, model)?;
+    let ndjson = provider == "ollama";
+    if ndjson {
+        let info = discovery::ollama_detail(server, model).await?;
+        if data["tools"] == true
+            && info["capabilities"]
+                .as_array()
+                .is_some_and(|caps| !caps.iter().any(|v| v == "tools"))
+        {
+            return Err("У этой модели Ollama нет поддержки инструментов.".into());
+        }
+    }
+    let req = server
+        .request(Method::POST, &path)
+        .json(&requests::body(provider, data)?);
+    state.stats = Stats::default();
+    let mut res = server.send(req).await?;
+    let mut framer = Framer::default();
+    while let Some(chunk) = res.chunk().await.map_err(network_error)? {
+        framer.push(&chunk, ndjson, |event| {
+            state.event(server, data, event, &emit)
+        })?;
+        if state.done {
+            return Ok(());
+        }
+    }
+    framer.push(b"\n\n", ndjson, |event| {
+        state.event(server, data, event, &emit)
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arbitrary_utf8_chunk_boundaries() {
+        let mut events = vec![];
+        let mut framer = Framer::default();
+        let raw = ": heartbeat\r\nevent: message\r\ndata: {\"id\":\r\ndata: \"Проверка\"}\r\n\r\ndata: [DONE]\n\n";
+        for byte in raw.as_bytes().chunks(1) {
+            framer
+                .push(byte, false, |item| {
+                    events.push(String::from_utf8(item.to_vec()).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(events, vec!["{\"id\":\n\"Проверка\"}", "[DONE]"]);
+        let mut events = vec![];
+        framer
+            .push(b"{\"a\":1}\n{\"a\":2}\n", true, |item| {
+                events.push(serde_json::from_slice::<Value>(item).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(events, vec![json!({"a":1}), json!({"a":2})]);
+    }
+
+    #[test]
+    fn invalid_or_truncated_tool_never_returns_a_patch() {
+        for path in ["../other", "C:\\other", "file:stream", "\\\\server\\file"] {
+            let tool = PendingTool {
+                name: "propose_edit".into(),
+                args: json!({"path":path,"content":"x","delete":false}).to_string(),
+            };
+            assert!(tool.proposal().is_err());
+        }
+        let mut state = Generation::default();
+        state.tool(
+            0,
+            &json!({"name":"propose_edit","args":{"path":"a","content":"x","delete":false}}),
+        );
+        state.text = "часть".into();
+        state.stop_reason("length").unwrap();
+        assert_eq!(
+            state.finish(&Value::Null, false).unwrap()["edits"],
+            json!([])
+        );
+    }
+}

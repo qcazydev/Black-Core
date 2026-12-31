@@ -1,0 +1,1393 @@
+//! Private, loopback-only llama.cpp instance. Files contain data and are never
+//! used as command lines. The caller only receives model IDs, never the token.
+use reqwest::{Client, Url};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    net::{IpAddr, TcpListener},
+    os::windows::{
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tauri::{Emitter, Manager};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+use windows_sys::Win32::{
+    Storage::FileSystem::GetDriveTypeW,
+    System::{
+        JobObjects::*,
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        Threading::CREATE_NO_WINDOW,
+    },
+};
+
+type Result<T> = std::result::Result<T, String>;
+type Json = Result<Value>;
+const MIB: u64 = 1024 * 1024;
+const MAX_FILE: u64 = 512 * 1024 * MIB;
+const REPARSE: u32 = 0x400;
+
+fn io_error(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "Файл или папка модели больше не доступны по сохранённому пути. Выберите файл GGUF заново.".into(),
+        std::io::ErrorKind::PermissionDenied => "Windows запретила доступ к модели. Проверьте права на файл и папку.".into(),
+        std::io::ErrorKind::UnexpectedEof => "Файл GGUF обрывается до конца заголовка. Проверьте загрузку и контрольную сумму.".into(),
+        _ => format!("Ошибка доступа к файлу модели: {e}"),
+    }
+}
+
+// Reject UNC paths, mounted network drives, devices, ADS and junctions. This
+// also prevents a directory search from following a link to a remote share.
+fn local_path(path: &Path) -> Result<()> {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let letter = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) if path.is_absolute() => letter,
+            _ => return Err("Модели должны находиться на локальном диске".into()),
+        },
+        _ => return Err("Укажите полный путь к модели на локальном диске".into()),
+    };
+    let drive = [letter as u16, 58, 92, 0];
+    if !matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, 2 | 3 | 6) {
+        return Err("Для моделей поддерживаются только локальные диски".into());
+    }
+    let mut current = PathBuf::from(format!("{}:\\", letter as char));
+    for part in parts {
+        match part {
+            Component::RootDir => continue,
+            Component::Normal(s) if !s.to_string_lossy().contains(':') => current.push(s),
+            _ => return Err("Недопустимый путь к модели".into()),
+        }
+        if fs::symlink_metadata(&current)
+            .map_err(io_error)?
+            .file_attributes()
+            & REPARSE
+            != 0
+        {
+            return Err("Ссылки и точки перенаправления в пути к модели запрещены".into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Info {
+    size: u64,
+    layers: Option<u64>,
+    context: Option<u64>,
+    kv_bytes: Option<u64>,
+}
+
+// Read the GGUF metadata only. Size limits apply before allocation or seeking,
+// even for malformed files with arbitrary lengths in the header.
+struct Header<R>(R);
+impl<R: Read + Seek> Header<R> {
+    fn integer(&mut self, n: usize) -> Result<u64> {
+        let mut b = [0; 8];
+        self.0.read_exact(&mut b[..n]).map_err(io_error)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn skip(&mut self, n: u64) -> Result<()> {
+        if n > 256 * MIB || self.0.seek(SeekFrom::Current(n as i64)).map_err(io_error)? > 256 * MIB
+        {
+            return Err("Слишком большой заголовок GGUF".into());
+        }
+        Ok(())
+    }
+    fn string(&mut self) -> Result<String> {
+        let len = self.integer(8)?;
+        if len > 1024 {
+            return Err("Повреждён заголовок GGUF".into());
+        }
+        let mut b = vec![0; len as usize];
+        self.0.read_exact(&mut b).map_err(io_error)?;
+        String::from_utf8(b).map_err(|_| "Неверная кодировка GGUF".into())
+    }
+    fn num_bytes(kind: u64) -> Result<usize> {
+        match kind {
+            0 | 1 | 7 => Ok(1),
+            2 | 3 => Ok(2),
+            4..=6 => Ok(4),
+            10..=12 => Ok(8),
+            _ => Err("Неизвестный тип метаданных GGUF".into()),
+        }
+    }
+    fn metadata(&mut self, size: u64) -> Result<Info> {
+        if self.integer(4)? != u32::from_le_bytes(*b"GGUF") as u64
+            || !matches!(self.integer(4)?, 2 | 3)
+        {
+            return Err("Нужен файл GGUF версии 2 или 3".into());
+        }
+        let tensors = self.integer(8)?;
+        let fields = self.integer(8)?;
+        if !(1..=5_000_000).contains(&tensors) || !(1..=65536).contains(&fields) {
+            return Err("В GGUF отсутствуют веса или повреждён заголовок".into());
+        }
+        let mut map = HashMap::new();
+        let mut arch = String::new();
+        let mut budget = 4_000_000;
+        for _ in 0..fields {
+            let key = self.string()?;
+            match self.integer(4)? {
+                8 if key == "general.architecture" => arch = self.string()?,
+                8 => {
+                    let n = self.integer(8)?;
+                    self.skip(n)?;
+                }
+                9 => {
+                    let kind = self.integer(4)?;
+                    let count = self.integer(8)?;
+                    if kind == 8 {
+                        if count > budget {
+                            return Err("Превышен размер словаря GGUF".into());
+                        }
+                        budget -= count;
+                        // Most vocabulary tokens are only a few bytes. Read
+                        // them from the buffer instead of seeking once per
+                        // token (hundreds of thousands of Windows syscalls).
+                        let mut small = [0u8; 256];
+                        for item in 0..count {
+                            let n = self.integer(8)?;
+                            if n > 256 || item % 4096 == 0 {
+                                self.skip(n)?;
+                            } else {
+                                self.0
+                                    .read_exact(&mut small[..n as usize])
+                                    .map_err(io_error)?;
+                            }
+                        }
+                    } else {
+                        self.skip(count.saturating_mul(Self::num_bytes(kind)? as u64))?;
+                    }
+                }
+                kind => {
+                    map.insert(key, self.integer(Self::num_bytes(kind)?)?);
+                }
+            }
+        }
+        if self
+            .0
+            .stream_position()
+            .map_err(io_error)?
+            .saturating_add(tensors * 24)
+            >= size
+            || arch.is_empty()
+            || arch == "clip"
+        {
+            return Err("Неполный файл или неподдерживаемый тип GGUF".into());
+        }
+        if map.get("split.count").copied().unwrap_or(1) > 1 {
+            return Err("Для этой сборки нужна модель в одном файле GGUF".into());
+        }
+        let value = |key: &str| {
+            map.get(&format!("{arch}.{key}"))
+                .copied()
+                .filter(|n| (1..=16_777_216).contains(n))
+        };
+        let layers = value("block_count").filter(|n| *n <= 8192);
+        let heads = value("attention.head_count");
+        let head_dim = value("embedding_length").zip(heads).map(|(d, h)| d / h);
+        let k = value("attention.key_length").or(head_dim);
+        let v = value("attention.value_length").or(head_dim);
+        let kv_bytes = (|| {
+            let kv_heads = value("attention.head_count_kv").or(heads)?;
+            (k? + v?)
+                .checked_mul(2)?
+                .checked_mul(kv_heads)?
+                .checked_mul(layers?)
+        })();
+        Ok(Info {
+            size,
+            layers,
+            context: value("context_length"),
+            kv_bytes,
+        })
+    }
+}
+
+fn inspect(path: &Path) -> Result<Info> {
+    if !path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+    {
+        return Err("Выберите локальный файл .gguf".into());
+    }
+    local_path(path)?;
+    let f = File::open(path).map_err(io_error)?;
+    let meta = f.metadata().map_err(io_error)?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return Err("Неверный размер файла GGUF".into());
+    }
+    Header(BufReader::new(f)).metadata(meta.len())
+}
+fn name(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(',', "_")
+}
+fn describe(path: &Path, info: &Info, ctx: u64) -> Value {
+    let overhead = info
+        .kv_bytes
+        .map(|n| n.saturating_mul(ctx).saturating_add(384 * MIB));
+    json!({"path":path, "name":name(path), "size":info.size,
+           "estimate":info.size.saturating_add(overhead.unwrap_or(384*MIB)),
+           "contextMax":info.context, "totalLayers":info.layers.map(|n| n+1)})
+}
+fn context(input: &Value) -> u64 {
+    input["context"]
+        .as_u64()
+        .unwrap_or(4096)
+        .clamp(128, 1_048_576)
+}
+fn model_path(input: &Value) -> Result<PathBuf> {
+    input["path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or("Сначала выберите файл GGUF".into())
+}
+fn scan(dir: PathBuf, input: Value) -> Json {
+    let mut models = vec![];
+    let mut rejected = vec![];
+    let ctx = context(&input);
+    if let Ok(path) = model_path(&input) {
+        let info = inspect(&path)?;
+        return Ok(json!({"dir":path.parent(),"models":[describe(&path,&info,ctx)]}));
+    }
+    let root = match input["dir"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => PathBuf::from(s),
+        None => {
+            fs::create_dir_all(&dir).map_err(io_error)?;
+            dir
+        }
+    };
+    local_path(&root)?;
+    let mut pending = vec![(root.clone(), 0)];
+    let mut count = 0;
+    while let Some((folder, depth)) = pending.pop() {
+        let entries = match fs::read_dir(folder) {
+            Ok(it) => it,
+            Err(_) if depth > 0 => continue,
+            Err(e) => return Err(io_error(e)),
+        };
+        for item in entries.flatten() {
+            count += 1;
+            if count > 100_000 || models.len() > 2000 {
+                return Err("Слишком большая папка. Выберите вложенный каталог с моделями".into());
+            }
+            let Ok(meta) = item.metadata() else { continue };
+            if meta.file_attributes() & REPARSE != 0 {
+                continue;
+            }
+            let path = item.path();
+            if meta.is_dir() && depth < 8 {
+                pending.push((path, depth + 1));
+            } else if meta.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+            {
+                match inspect(&path) {
+                    Ok(info) => models.push(describe(&path, &info, ctx)),
+                    Err(error) if rejected.len() < 100 => {
+                        rejected.push(json!({"path":path,"error":error}))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    models.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(json!({"dir":root,"models":models,"rejected":rejected}))
+}
+fn estimate(input: &Value) -> Json {
+    let info = inspect(&model_path(input)?)?;
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let free_ram = (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys);
+    let free_vram = crate::monitor::gpu_memory().map(|(free, _)| free);
+    let ctx = context(input);
+    let kv = info.kv_bytes.map(|n| n.saturating_mul(ctx));
+    let total = info.layers.map(|n| n + 1);
+    let gpu = input["layers"].as_u64() != Some(0)
+        && match input["backend"].as_str() {
+            Some("cpu") => false,
+            Some("cuda") => true,
+            _ => free_vram.is_some(),
+        };
+    let footprint = info.size.saturating_add(kv.unwrap_or(0));
+    let layers = if gpu {
+        total.and_then(|n| {
+            input["layers"]
+                .as_u64()
+                .or_else(|| {
+                    Some(
+                        free_vram?
+                            .saturating_sub((1024 + 256) * MIB)
+                            .saturating_mul(n)
+                            / footprint.max(1),
+                    )
+                })
+                .map(|l| l.min(n))
+        })
+    } else {
+        Some(0)
+    };
+    let gpu_bytes = match layers {
+        Some(0) => Some(0),
+        Some(n) => total.map(|t| footprint.saturating_mul(n) / t),
+        None => None,
+    };
+    let vram = gpu_bytes.map(|b| {
+        if b > 0 {
+            b.saturating_add(256 * MIB)
+        } else {
+            0
+        }
+    });
+    let ram = footprint
+        .saturating_sub(gpu_bytes.unwrap_or(0))
+        .saturating_add(384 * MIB);
+    let mut warnings = vec![];
+    if info.context.is_some_and(|n| n < ctx) {
+        warnings.push("Контекст больше обученного окна модели.")
+    }
+    if free_ram.is_some_and(|n| n < ram) {
+        warnings.push("Может не хватить оперативной памяти.")
+    }
+    if gpu && free_vram.is_none() {
+        warnings.push("Не удалось определить доступную видеопамять.")
+    }
+    if gpu && (layers == Some(0) || vram.zip(free_vram).is_some_and(|(v, f)| v > f)) {
+        warnings
+            .push("Для ускорения может не хватить VRAM. Уменьшите контекст или число слоёв на GPU.")
+    }
+    if kv.is_none() {
+        warnings.push("Размер кэша KV неизвестен. Оценка учитывает только веса и служебную память.")
+    }
+    Ok(
+        json!({"ram":ram, "vram":vram, "freeRam":free_ram, "freeVram":free_vram, "kv":kv, "layers":layers,
+              "totalLayers":total,"contextMax":info.context,"warning":(!warnings.is_empty()).then(||warnings.join(" "))}),
+    )
+}
+
+#[derive(Default)]
+struct StartupLog {
+    lines: VecDeque<String>,
+    layers: Option<u64>,
+    progress: Option<f64>,
+    finished: bool,
+}
+
+impl StartupLog {
+    fn push(&mut self, line: String) {
+        if self.finished {
+            return;
+        }
+        if let Some((_, tail)) = line.split_once("offloaded ") {
+            if let Some((count, _)) = tail.split_once('/') {
+                self.layers = count.trim().parse().ok().or(self.layers);
+            }
+        }
+        if line.contains("load") {
+            if let Some((_, tail)) = line.split_once("progress = ") {
+                if let Some(token) = tail.split_whitespace().next() {
+                    if let Ok(value) = token.trim_end_matches('%').parse::<f64>() {
+                        let scale = if token.ends_with('%') { 1.0 } else { 100.0 };
+                        self.progress = Some((value * scale).clamp(0.0, 100.0));
+                    }
+                }
+            }
+        }
+        if self.lines.len() == 60 {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+}
+
+struct Runtime {
+    child: Child,
+    _job: OwnedHandle,
+    token: String,
+    url: String,
+    path: PathBuf,
+    backend: String,
+    ctx: u64,
+    started: Instant,
+    load_ms: Option<u64>,
+    log: Arc<Mutex<StartupLog>>,
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+#[derive(Default)]
+struct Controller {
+    generation: u64,
+    server: Option<Runtime>,
+    error: Option<String>,
+    last_log: VecDeque<String>,
+}
+impl Controller {
+    fn stop(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.server.take();
+        self.error = None;
+        self.last_log.clear();
+    }
+    fn fail(&mut self, reason: String) {
+        if let Some(server) = self.server.take() {
+            self.last_log = lock(&server.log).lines.clone();
+        }
+        self.error = Some(reason);
+    }
+    fn check(&mut self) {
+        if let Some(server) = self.server.as_mut() {
+            match server.child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) => self.fail(format!(
+                    "llama.cpp завершил работу ({status}). Проверьте модель и параметры памяти."
+                )),
+                Err(e) => self.fail(format!("Не удалось проверить процесс llama.cpp: {e}")),
+            }
+        }
+    }
+    fn status(&mut self) -> Value {
+        self.check();
+        if let Some(s) = &self.server {
+            let log = lock(&s.log);
+            let ready = s.load_ms.is_some();
+            return json!({
+                "state": if ready {"ready"} else {"loading"},
+                "model": name(&s.path), "path":s.path, "pid":s.child.id(), "backend":s.backend,
+                "context":s.ctx, "error":null, "log":log.lines, "loadMs":s.load_ms,
+                "layers":if s.backend=="cpu" { Some(0) } else {log.layers},
+                "progress":if ready {Some(100.)} else {log.progress}
+            });
+        }
+        json!({"state":if self.error.is_some() {"error"} else {"idle"}, "model":null,"path":null,"pid":null,
+               "backend":null,"context":null,"error":self.error,"log":self.last_log,"loadMs":null,"layers":null,"progress":null})
+    }
+}
+static ENGINE: LazyLock<Mutex<Controller>> = LazyLock::new(Default::default);
+static DOWNLOAD: Mutex<Option<Arc<tokio::sync::Notify>>> = Mutex::new(None);
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn connection() -> Result<(String, String)> {
+    let mut engine = lock(&ENGINE);
+    engine.check();
+    if let Some(server) = &engine.server {
+        if server.load_ms.is_some() {
+            return Ok((format!("{}/v1", server.url), server.token.clone()));
+        }
+        return Err("Модель загружается. Дождитесь готовности.".into());
+    }
+    Err(engine
+        .error
+        .clone()
+        .unwrap_or_else(|| "Сначала загрузите модель GGUF".into()))
+}
+
+pub fn cancel_download() {
+    if let Some(cancel) = &*lock(&DOWNLOAD) {
+        cancel.notify_one()
+    }
+}
+pub fn shutdown() {
+    cancel_download();
+    lock(&ENGINE).stop()
+}
+
+// The job handle is owned only by Black Core. Windows kills the entire job on
+// last-handle close even when the parent crashes or is forcibly terminated.
+fn attach_job(child: &Child) -> Result<OwnedHandle> {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err("Не удалось создать группу процесса llama.cpp".into());
+        }
+        let owned = OwnedHandle::from_raw_handle(job);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(job, child.as_raw_handle()) == 0
+        {
+            return Err(format!(
+                "Не удалось привязать процесс llama.cpp: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(owned)
+    }
+}
+
+fn launch(folder: &Path, path: &Path, backend: &str, input: &Value) -> Result<Runtime> {
+    let dir = folder.join(backend);
+    let exe = dir.join("llama-server.exe");
+    if !exe.is_file() {
+        return Err(format!("Компонент llama.cpp ({backend}) не установлен"));
+    }
+    let token = Uuid::new_v4().simple().to_string();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|s| s.local_addr())
+        .map_err(|e| format!("Нет свободного локального порта: {e}"))?
+        .port();
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(&dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env_clear();
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "PROGRAMDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "NUMBER_OF_PROCESSORS",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(windows) = std::env::var_os("SystemRoot") {
+        cmd.env("PATH", PathBuf::from(windows).join("System32"));
+    }
+    let ctx = context(input);
+    cmd.env("LLAMA_API_KEY", &token)
+        .args(["--host", "127.0.0.1", "--port"])
+        .arg(port.to_string())
+        .args([
+            "--offline",
+            "--no-ui",
+            "--no-agent",
+            "--no-slots",
+            "--no-mmproj",
+            "--cache-ram",
+            "0",
+            "--log-colors",
+            "off",
+            "--parallel",
+            "1",
+            "--ctx-size",
+        ])
+        .arg(ctx.to_string())
+        .arg("--alias")
+        .arg(name(path))
+        .arg("--model")
+        .arg(path);
+    if let Some(n) = input["threads"].as_u64().filter(|n| *n != 0) {
+        cmd.arg("--threads").arg(n.min(256).to_string());
+    }
+    if backend == "cuda" {
+        let layers = input["layers"]
+            .as_u64()
+            .map(|n| n.min(8193).to_string())
+            .unwrap_or("auto".into());
+        cmd.args([
+            "--device",
+            "CUDA0",
+            "--verbosity",
+            "4",
+            "--fit",
+            "on",
+            "--fit-target",
+            "1024",
+            "--gpu-layers",
+            &layers,
+        ]);
+    } else {
+        cmd.args(["--device", "none", "--fit", "off"]);
+    }
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска llama.cpp ({backend}): {e}"))?;
+    let job = attach_job(&child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    let log = Arc::new(Mutex::new(StartupLog::default()));
+    if let Some(stderr) = child.stderr.take() {
+        let sink = log.clone();
+        let secret = token.clone();
+        std::thread::spawn(move || {
+            // Delimit both line endings used by llama.cpp's progress display.
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while let Ok(buf) = reader.fill_buf() {
+                if buf.is_empty() {
+                    break;
+                }
+                let size = buf.len();
+                for &b in buf {
+                    if matches!(b, 10 | 13) {
+                        if !line.is_empty() {
+                            let msg = String::from_utf8_lossy(&line).replace(&secret, "***");
+                            if !msg.contains("request: GET /health")
+                                && !msg.contains("request: GET /v1/models")
+                            {
+                                lock(&sink).push(msg);
+                            }
+                            line.clear();
+                        }
+                    } else if line.len() < 1024 {
+                        line.push(b)
+                    }
+                }
+                reader.consume(size);
+            }
+        });
+    }
+    Ok(Runtime {
+        child,
+        _job: job,
+        token,
+        url: format!("http://127.0.0.1:{port}"),
+        path: path.into(),
+        backend: backend.into(),
+        ctx,
+        started,
+        load_ms: None,
+        log,
+    })
+}
+
+async fn load_progress(id: u64) {
+    crate::tls_init();
+    let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .read_timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (url, token, log) = {
+            let ctl = lock(&ENGINE);
+            let Some(server) = &ctl.server else { return };
+            if ctl.generation != id || server.load_ms.is_some() {
+                return;
+            }
+            (server.url.clone(), server.token.clone(), server.log.clone())
+        };
+        let Ok(mut response) = client
+            .get(format!("{url}/models/sse"))
+            .bearer_auth(token)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            return;
+        }
+        let mut line = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            for byte in chunk {
+                if byte != 10 {
+                    if line.len() > 128 * 1024 {
+                        return;
+                    }
+                    line.push(byte);
+                } else {
+                    if let Some(data) = line.strip_prefix(b"data:") {
+                        if let Ok(msg) = serde_json::from_slice::<Value>(data) {
+                            if let Some(value) =
+                                msg.pointer("/data/progress/value").and_then(Value::as_f64)
+                            {
+                                lock(&log).progress = Some(value.clamp(0., 1.) * 100.);
+                            }
+                        }
+                    }
+                    line.clear();
+                }
+            }
+        }
+        return;
+    }
+}
+
+async fn ready(id: u64) -> Result<()> {
+    crate::tls_init();
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|_| "Не удалось создать локальный HTTP-клиент")?;
+    loop {
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        let (url, token, model) = {
+            let mut ctl = lock(&ENGINE);
+            if ctl.generation != id {
+                return Err("Загрузка отменена".into());
+            }
+            ctl.check();
+            let s = ctl
+                .server
+                .as_ref()
+                .ok_or_else(|| ctl.error.clone().unwrap_or("Модель выгружена".into()))?;
+            if s.started.elapsed() > Duration::from_secs(300) {
+                return Err("Превышено время запуска модели".into());
+            }
+            (s.url.clone(), s.token.clone(), name(&s.path))
+        };
+        let Ok(res) = client.get(format!("{url}/health")).send().await else {
+            continue;
+        };
+        if !res.status().is_success() {
+            continue;
+        }
+        let Ok(res) = client
+            .get(format!("{url}/v1/models"))
+            .bearer_auth(token)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !res.status().is_success() {
+            return Err(format!(
+                "Ошибка доступа к локальной модели: HTTP {}",
+                res.status()
+            ));
+        }
+        let models = res
+            .json::<Value>()
+            .await
+            .map_err(|_| "Неверный список моделей llama.cpp")?;
+        if models["data"][0]["id"].as_str() != Some(model.as_str()) {
+            return Err("llama.cpp сообщил другое имя модели".into());
+        }
+        let mut ctl = lock(&ENGINE);
+        if ctl.generation != id {
+            return Err("Загрузка отменена".into());
+        }
+        let s = ctl.server.as_mut().ok_or("Модель выгружена")?;
+        lock(&s.log).finished = true;
+        if s.backend == "cuda" && lock(&s.log).layers == Some(0) {
+            return Err(
+                "Модель не поместилась в VRAM. Уменьшите контекст или выберите режим CPU.".into(),
+            );
+        }
+        s.load_ms = Some(s.started.elapsed().as_millis() as u64);
+        return Ok(());
+    }
+}
+
+async fn load(runtime: PathBuf, input: Value) -> Json {
+    let path = model_path(&input)?;
+    let requested = input["backend"].as_str().unwrap_or("auto");
+    if !matches!(requested, "cpu" | "cuda" | "auto") {
+        return Err("Выберите CPU, CUDA или автоматический режим".into());
+    }
+    let previous = lock(&ENGINE).generation;
+    let probe_path = path.clone();
+    let (info, nvidia) = tokio::task::spawn_blocking(move || {
+        (inspect(&probe_path), crate::monitor::gpu_memory().is_some())
+    })
+    .await
+    .map_err(|_| "Ошибка чтения заголовка GGUF")?;
+    let info = info?;
+    if let (Some(n), Some(max)) = (input["layers"].as_u64(), info.layers) {
+        if n > max + 1 && requested != "cpu" {
+            return Err(format!("В модели всего {} слоёв с выходным слоем", max + 1));
+        }
+    }
+    let id = {
+        let mut ctl = lock(&ENGINE);
+        if ctl.generation != previous {
+            return Err("Загрузка отменена".into());
+        }
+        ctl.stop();
+        ctl.generation
+    };
+    let backends: &[&str] = match requested {
+        "cuda" if input["layers"].as_u64() != Some(0) => &["cuda"],
+        "auto" if nvidia && input["layers"].as_u64() != Some(0) => &["cuda", "cpu"],
+        _ => &["cpu"],
+    };
+    let mut failure = String::new();
+    for &backend in backends {
+        {
+            let mut ctl = lock(&ENGINE);
+            if ctl.generation != id {
+                return Err("Загрузка отменена".into());
+            }
+            match launch(&runtime, &path, backend, &input) {
+                Ok(server) => {
+                    if !failure.is_empty() {
+                        lock(&server.log).push(format!("Переход с CUDA на CPU: {failure}"));
+                    }
+                    ctl.error = None;
+                    ctl.server = Some(server);
+                }
+                Err(e) => {
+                    failure = e;
+                    continue;
+                }
+            }
+        }
+        let tracker = tokio::spawn(load_progress(id));
+        let result = ready(id).await;
+        tracker.abort();
+        let mut ctl = lock(&ENGINE);
+        if ctl.generation != id {
+            return Err("Загрузка отменена".into());
+        }
+        match result {
+            Ok(()) => return Ok(ctl.status()),
+            Err(e) => {
+                failure = e;
+                ctl.fail(failure.clone());
+            }
+        }
+    }
+    let mut ctl = lock(&ENGINE);
+    if ctl.generation == id {
+        ctl.fail(failure.clone())
+    }
+    Err(failure)
+}
+
+// Each HTTPS redirect is validated separately. Resolve once and connect only
+// to those addresses so a DNS change cannot redirect a download to the LAN.
+fn public_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_multicast()
+                || matches!(
+                    v.octets(),
+                    [0 | 240..=255, ..] | [100, 64..=127, ..] | [198, 18..=19, ..] | [192, 0, 0, _]
+                ))
+        }
+        IpAddr::V6(v) => {
+            matches!(v.segments(), [0x2000..=0x3fff, ..])
+                && !matches!(v.segments(), [0x2001, 0 | 0xdb8, ..] | [0x2002, ..])
+        }
+    }
+}
+fn validate_url(url: &Url) -> Result<()> {
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port_or_known_default() != Some(443)
+    {
+        return Err("Для загрузки нужна публичная ссылка HTTPS без логина и пароля".into());
+    }
+    Ok(())
+}
+fn verify_range(header: &str, offset: u64, total: Option<u64>) -> bool {
+    let Some((span, length)) = header
+        .strip_prefix("bytes ")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((start, end)) = span.split_once('-') else {
+        return false;
+    };
+    let (Ok(first), Ok(last), Ok(size)) = (
+        start.parse::<u64>(),
+        end.parse::<u64>(),
+        length.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    first == offset
+        && last >= first
+        && last.checked_add(1) == Some(size)
+        && size <= MAX_FILE
+        && total.is_none_or(|n| n == size)
+}
+async fn fetch_model(
+    mut url: Url,
+    offset: u64,
+    total: Option<u64>,
+    etag: Option<&str>,
+) -> Result<reqwest::Response> {
+    for _ in 0..8 {
+        if crate::app::is_offline() {
+            return Err("Скачивание остановлено в автономном режиме".into());
+        }
+        validate_url(&url)?;
+        let host = url.host_str().unwrap_or_default();
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::net::lookup_host((host, 443)),
+        )
+        .await
+        .map_err(|_| "Превышено время поиска сервера")?
+        .map_err(|_| "Не удалось найти сервер модели")?
+        .collect::<Vec<_>>();
+        if addresses.is_empty() || addresses.iter().any(|a| !public_address(a.ip())) {
+            return Err("Скачивание с локальных адресов запрещено".into());
+        }
+        crate::tls_init();
+        let client = Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .resolve_to_addrs(host, &addresses)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(25))
+            .read_timeout(Duration::from_secs(75))
+            .build()
+            .map_err(|_| "Не удалось создать клиент загрузки")?;
+        let mut get = client.get(url.clone());
+        if offset > 0 {
+            get = get.header("range", format!("bytes={offset}-"));
+            if let Some(tag) = etag {
+                get = get.header("if-range", tag);
+            }
+        }
+        let response = get.send().await.map_err(|_| {
+            "Не удалось получить модель. Проверьте ссылку и подключение к интернету."
+        })?;
+        if response.status().is_redirection() {
+            url = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| url.join(s).ok())
+                .ok_or("Сервер прислал неверную ссылку")?;
+            continue;
+        }
+        if offset > 0 {
+            let range = response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                || !verify_range(range, offset, total)
+            {
+                return Err("Сервер не поддерживает докачку или модель изменилась".into());
+            }
+        } else if response.status() != reqwest::StatusCode::OK {
+            return Err(format!("Сервер модели вернул HTTP {}", response.status()));
+        }
+        return Ok(response);
+    }
+    Err("Слишком много перенаправлений при загрузке модели".into())
+}
+struct TempFile(PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+struct DownloadGuard;
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        lock(&DOWNLOAD).take();
+    }
+}
+
+async fn download(app: &tauri::AppHandle, folder: PathBuf, input: Value) -> Json {
+    let url = Url::parse(input["url"].as_str().unwrap_or("").trim())
+        .map_err(|_| "Проверьте ссылку на файл GGUF")?;
+    validate_url(&url)?;
+    let filename = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .unwrap_or_default()
+        .to_owned();
+    if filename.len() > 180
+        || filename.len() < 6
+        || !filename.to_ascii_lowercase().ends_with(".gguf")
+        || filename.starts_with('.')
+        || !filename
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.%+".contains(&c))
+    {
+        return Err("Укажите прямую ссылку на файл с расширением .gguf".into());
+    }
+    let sha = input["sha256"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !sha.is_empty() && (sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return Err("SHA-256 должен содержать 64 шестнадцатеричные цифры".into());
+    }
+    fs::create_dir_all(&folder).map_err(io_error)?;
+    local_path(&folder)?;
+    let dest = folder.join(&filename);
+    if dest.exists() {
+        return Err("Такая модель уже есть в библиотеке".into());
+    }
+    let mut response = fetch_model(url.clone(), 0, None, None).await?;
+    let total = response.content_length();
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.starts_with('"') && v.ends_with('"'))
+        .map(str::to_owned);
+    if total.is_some_and(|n| !(24..=MAX_FILE).contains(&n)) {
+        return Err("Недопустимый размер файла модели".into());
+    }
+    let partial = TempFile(folder.join(format!("download-{}.part", Uuid::new_v4())));
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&partial.0)
+        .await
+        .map_err(io_error)?;
+    let mut count = 0u64;
+    let mut digest = Sha256::new();
+    let mut sent = Instant::now();
+    let mut leading = Vec::new();
+    let emit = |n: u64| {
+        let _ = app.emit(
+            "engine-progress",
+            json!({"name":filename,"bytes":n,"total":total}),
+        );
+    };
+    emit(0);
+    let mut retries = 0;
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) if total.is_none_or(|n| count == n) => break,
+            _ if retries < 4 && (count == 0 || !sha.is_empty() || etag.is_some()) => {
+                retries += 1;
+                tokio::time::sleep(Duration::from_secs(retries * 2)).await;
+                response = fetch_model(url.clone(), count, total, etag.as_deref()).await?;
+                continue;
+            }
+            _ => return Err("Соединение прервано во время скачивания модели".into()),
+        };
+        count += chunk.len() as u64;
+        if count > MAX_FILE {
+            return Err("Файл превышает лимит 512 ГиБ".into());
+        }
+        if leading.len() < 4 {
+            leading.extend_from_slice(&chunk[..(4 - leading.len()).min(chunk.len())]);
+            if !b"GGUF".starts_with(&leading) {
+                return Err(
+                    "Сервер вернул файл другого формата. Проверьте прямую ссылку на GGUF.".into(),
+                );
+            }
+        }
+        digest.update(&chunk);
+        file.write_all(&chunk).await.map_err(io_error)?;
+        if sent.elapsed() > Duration::from_millis(220) {
+            emit(count);
+            sent = Instant::now();
+        }
+    }
+    file.flush().await.map_err(io_error)?;
+    file.sync_all().await.map_err(io_error)?;
+    drop(file);
+    if total.is_some_and(|n| n != count) {
+        return Err("Скачан неполный файл модели".into());
+    }
+    let actual = format!("{:x}", digest.finalize());
+    if !sha.is_empty() && sha != actual {
+        return Err("Контрольная сумма SHA-256 не совпадает. Файл отклонён.".into());
+    }
+    let inspect_path = partial.0.clone();
+    let info = tokio::task::spawn_blocking(move || {
+        Header(BufReader::new(File::open(inspect_path).map_err(io_error)?)).metadata(count)
+    })
+    .await
+    .map_err(|_| "Не удалось проверить файл GGUF")??;
+    // On Windows hard_link cannot overwrite an existing destination.
+    fs::hard_link(&partial.0, &dest).map_err(io_error)?;
+    emit(count);
+    let mut result = describe(&dest, &info, context(&input));
+    result["sha256"] = json!(actual);
+    Ok(result)
+}
+
+pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) -> Json {
+    let library = || {
+        app.path()
+            .app_local_data_dir()
+            .map(|dir| dir.join("models"))
+            .map_err(|_| "Недоступна папка моделей")
+    };
+    match op {
+        "engine.status" => Ok(lock(&ENGINE).status()),
+        "engine.unload" => {
+            let mut ctl = lock(&ENGINE);
+            ctl.stop();
+            Ok(ctl.status())
+        }
+        "engine.cancel" => {
+            cancel_download();
+            Ok(Value::Null)
+        }
+        "engine.scan" => {
+            let dir = library()?;
+            tokio::task::spawn_blocking(move || scan(dir, data))
+                .await
+                .map_err(|_| "Не удалось найти файлы моделей")?
+        }
+        "engine.estimate" => tokio::task::spawn_blocking(move || estimate(&data))
+            .await
+            .map_err(|_| "Не удалось оценить объём памяти")?,
+        "engine.load" => {
+            let runtime = if cfg!(debug_assertions) {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime")
+            } else {
+                app.path()
+                    .resource_dir()
+                    .map_err(|_| "Не найдена папка ресурсов приложения")?
+                    .join("runtime")
+            };
+            load(runtime, data).await
+        }
+        "engine.download" => {
+            if offline {
+                return Err("В автономном режиме скачивание моделей отключено".into());
+            }
+            let signal = Arc::new(tokio::sync::Notify::new());
+            {
+                let mut active = lock(&DOWNLOAD);
+                if active.is_some() {
+                    return Err("Дождитесь окончания текущей загрузки".into());
+                }
+                *active = Some(signal.clone());
+            }
+            let _guard = DownloadGuard;
+            if crate::app::is_offline() {
+                return Err("Скачивание остановлено в автономном режиме".into());
+            }
+            tokio::select! {
+                biased;
+                _=signal.notified()=>Err("Скачивание отменено".into()),
+                result=download(app,library()?,data)=>result,
+            }
+        }
+        _ => Err("Неизвестная команда локальной модели".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn download_boundary() {
+        assert!(verify_range("bytes 100-199/200", 100, Some(200)));
+        assert!(!verify_range("bytes 0-199/200", 100, Some(200)));
+        assert!(!verify_range("bytes 100-198/199", 100, Some(200)));
+        assert!(!verify_range("bytes 100-18446744073709551615/0", 100, None));
+        for ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.1.1.1",
+            "100.64.5.1",
+            "::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "fd00:1:2::1",
+        ] {
+            assert!(!public_address(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_address("8.8.8.8".parse().unwrap()));
+        for link in [
+            "http://localhost/a.gguf",
+            "file:///c:/a.gguf",
+            "https://user:pw@example.org/a.gguf",
+            "https://example.org:8080/a.gguf",
+        ] {
+            assert!(validate_url(&Url::parse(link).unwrap()).is_err());
+        }
+        assert!(
+            validate_url(&Url::parse("https://huggingface.co/model/file.gguf").unwrap()).is_ok()
+        );
+        assert!(local_path(Path::new(r"\\server\share\model.gguf")).is_err());
+    }
+
+    #[test]
+    fn moved_model_is_reported() {
+        let missing =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{}.gguf", Uuid::new_v4()));
+        assert!(inspect(&missing)
+            .err()
+            .unwrap()
+            .contains("Выберите файл GGUF заново"));
+    }
+
+    #[test]
+    fn metadata_limits_and_memory() {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(6u64.to_le_bytes());
+        let mut put = |key: &str, val: u32| {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            if key == "general.architecture" {
+                bytes.extend(8u32.to_le_bytes());
+                bytes.extend(4u64.to_le_bytes());
+                bytes.extend(b"arch");
+            } else {
+                bytes.extend(4u32.to_le_bytes());
+                bytes.extend(val.to_le_bytes());
+            }
+        };
+        put("general.architecture", 0);
+        put("arch.context_length", 8192);
+        put("arch.block_count", 20);
+        put("arch.embedding_length", 2048);
+        put("arch.attention.head_count", 16);
+        put("arch.attention.head_count_kv", 4);
+        bytes.extend([0; 128]);
+        let size = bytes.len() as u64;
+        let info = Header(Cursor::new(&bytes)).metadata(size).unwrap();
+        assert_eq!(info.kv_bytes, Some(20 * 4 * 128 * 4));
+        assert_eq!(info.layers, Some(20));
+        assert_eq!(info.context, Some(8192));
+        assert!(Header(Cursor::new(&bytes[..100])).metadata(size).is_err());
+        bytes[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Header(Cursor::new(&bytes)).metadata(size).is_err());
+        bytes[0] = 0;
+        assert!(Header(Cursor::new(&bytes)).metadata(size).is_err());
+    }
+
+    #[test]
+    fn bounded_process_log() {
+        let mut log = StartupLog::default();
+        log.push("load_tensors: offloaded 17/29 layers to GPU".into());
+        log.push("load: progress = 0.42".into());
+        for _ in 0..80 {
+            log.push(String::from("loading"));
+        }
+        assert_eq!(log.layers, Some(17));
+        assert_eq!(log.progress, Some(42.0));
+        assert_eq!(log.lines.len(), 60);
+    }
+
+    #[tokio::test]
+    #[ignore = "Uses real local GGUF weights, CPU and optional CUDA"]
+    async fn live() {
+        crate::tls_init();
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                shutdown();
+            }
+        }
+        let _cleanup = Cleanup;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let folder = root.join(".local/models");
+        let runtime = root.join("runtime");
+        let inventory = scan(folder.clone(), json!({})).unwrap();
+        let models = inventory["models"].as_array().unwrap();
+        assert!(!models.is_empty(), "{inventory}");
+        let mode = std::env::var("BLACK_CORE_TEST_BACKENDS").unwrap_or("cpu,cuda".into());
+        let mut previous: Option<String> = None;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for model in models {
+            for backend in mode.split(',') {
+                let mut opts =
+                    json!({"path":model["path"],"context":2048,"threads":6,"backend":backend});
+                if backend == "cuda" {
+                    opts["layers"] = json!(16);
+                }
+                let estimate = estimate(&opts).unwrap();
+                eprintln!("{} {backend} оценка {estimate}", model["name"]);
+                let status = load(runtime.clone(), opts)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}. {}", lock(&ENGINE).status()));
+                assert_eq!(status["state"], "ready");
+                assert!(status["loadMs"].is_number());
+                assert_eq!(status["model"], model["name"]);
+                eprintln!(
+                    "{} {} загрузка {} мс, слои GPU {}, PID {}",
+                    model["name"],
+                    status["backend"],
+                    status["loadMs"],
+                    status["layers"],
+                    status["pid"]
+                );
+                if backend == "cuda" {
+                    for line in status["log"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| s.contains("CUDA") || s.contains("offload"))
+                    {
+                        eprintln!("{line}");
+                    }
+                    assert!(
+                        status["layers"].as_u64().unwrap_or_default() > 0,
+                        "{status}"
+                    );
+                }
+                let (url, key) = connection().unwrap();
+                assert!(url.starts_with("http://127.0.0.1:"));
+                assert!(!status.to_string().contains(&key));
+                if let Some(old) = previous.take() {
+                    assert!(client.get(old).send().await.is_err());
+                }
+                let denied = client
+                    .post(format!("{url}/chat/completions"))
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+                previous = Some(format!("{url}/models"));
+                crate::providers::live_local(
+                    url,
+                    key,
+                    name(Path::new(model["path"].as_str().unwrap())),
+                )
+                .await;
+            }
+        }
+        shutdown();
+        assert!(connection().is_err());
+        assert_eq!(lock(&ENGINE).status()["state"], "idle");
+        assert!(client.get(previous.unwrap()).send().await.is_err());
+        eprintln!("Выгрузка завершена. Порт закрыт.");
+    }
+}

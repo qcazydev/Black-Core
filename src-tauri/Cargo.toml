@@ -1,0 +1,37 @@
+[package]
+name = "black-core"
+version = "1.0.0"
+description = "Black Core"
+edition = "2021"
+default-run = "black-core"
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json","stream","rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["std","ring","tls12"] }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+sha2 = "0.10"
+futures-util = "0.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
+libloading = "0.9"
+rfd = "0.17"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation","Win32_System_JobObjects","Win32_Security",
+  "Win32_System_Threading","Win32_Security_Credentials","Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation","Win32_System_Performance","Win32_System_ProcessStatus",
+  "Win32_System_Diagnostics_ToolHelp","Win32_System_Registry","Win32_System_Power"
+] }
+
+[profile.release]
+strip = true
+
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,718 @@
+import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  type Provider,
+  type Model,
+  type Config,
+  type Configs,
+  type EngineStatus,
+  type Tuning,
+  type LocalModel,
+  type Run,
+  type Hardware,
+  cloud,
+  goTrainingNotice,
+  providers,
+  unencryptedRemote,
+  initialConfigs,
+  rpc,
+  uid,
+} from "./api";
+import {
+  fresh,
+  messagesFor,
+  type Edit,
+  type Message,
+  type Conversation,
+  type Project,
+  type Mode,
+} from "./Chat";
+import { defaults, type DownloadState } from "./Library";
+
+export type Page = "chat" | "library" | "connections" | "monitor" | "settings";
+type Settings = {
+  provider: Provider;
+  configs: Configs;
+  active: string;
+  profiles: Record<string, Tuning>;
+  generations: Record<string, Config>;
+  hidden: string[];
+  local: LocalModel[];
+  current?: string;
+  panel: boolean;
+  size: number;
+  autoLoad: boolean;
+  themeCompact: boolean;
+};
+const initial: Settings = {
+  provider: "builtin",
+  configs: initialConfigs,
+  active: "",
+  profiles: {},
+  generations: {},
+  hidden: [],
+  local: [],
+  panel: false,
+  size: 15,
+  autoLoad: false,
+  themeCompact: false,
+};
+const idle: EngineStatus = {
+  state: "idle",
+  model: null,
+  path: null,
+  backend: null,
+  pid: null,
+  error: null,
+  log: [],
+  context: null,
+  loadMs: null,
+  layers: null,
+  progress: null,
+};
+const mergeModels = (old: LocalModel[], items: LocalModel[]) =>
+  Array.from(new Map([...old, ...items].map((m) => [m.path, m])).values());
+const sortAt = <T extends { at: number }>(items: T[]) =>
+  items.toSorted((a, b) => b.at - a.at);
+const recovery = (chat: Conversation) => ({
+  ...chat,
+  messages: chat.messages.map((m) =>
+    m.pending
+      ? {
+          ...m,
+          pending: false,
+          error: "Работа прервана при закрытии приложения.",
+        }
+      : m,
+  ),
+});
+export function useStudio() {
+  const [page, setPage] = useState<Page>("chat");
+  const [notice, setNotice] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [offline, setOffline] = useState(true);
+  const [s, setS] = useState(initial);
+  const [engine, setEngine] = useState<EngineStatus>(idle);
+  const [download, setDownload] = useState<DownloadState>();
+  const [chats, setChats] = useState<Record<string, Conversation>>({});
+  const [projects, setProjects] = useState<Record<string, Project>>({});
+  const [models, setModels] = useState<Partial<Record<Provider, Model[]>>>({});
+  const [connections, setConnections] = useState<
+    Partial<Record<Provider, string>>
+  >({});
+  const [mode, setMode] = useState<Mode>("chat");
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [samples, setSamples] = useState<Hardware[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [bench, setBench] = useState("");
+  const settings = useRef(s),
+    chatMap = useRef(chats);
+  const interrupted = useRef(false),
+    working = useRef(false);
+  const boot = useRef(false);
+  const mapVersions = useRef<Partial<Record<Provider, number>>>({});
+  const queue = useRef(Promise.resolve());
+  const timers = useRef(new Map<string, number>());
+  const warn = (e: unknown) => setNotice(String(e));
+  const persist = (op: string, data: unknown) => {
+    queue.current = queue.current.then(() => rpc<void>(op, data)).catch(warn);
+    return queue.current;
+  };
+  const save = (kind: string, id: string, value: unknown) =>
+    persist("db.save", { kind, id, value });
+  const patch = (patch: Partial<Settings>) => {
+    const v = { ...settings.current, ...patch };
+    settings.current = v;
+    setS(v);
+    save("settings", "main", v);
+  };
+  const update = (chat: Conversation, delay = 0) => {
+    chatMap.current = { ...chatMap.current, [chat.id]: chat };
+    setChats(chatMap.current);
+    const key = chat.id,
+      pending = timers.current;
+    if (!delay) {
+      clearTimeout(pending.get(key));
+      pending.delete(key);
+      save("chat", key, chat);
+    } else if (!pending.has(key))
+      pending.set(
+        key,
+        window.setTimeout(() => {
+          pending.delete(key);
+          if (chatMap.current[key]) save("chat", key, chatMap.current[key]);
+        }, delay),
+      );
+  };
+  const draft = (id: string, fields: Pick<Conversation, "draft" | "files">) => {
+    const chat = chatMap.current[id];
+    if (chat) update({ ...chat, ...fields }, 300);
+  };
+  const reviewed = (id: string, edit: Edit) => {
+    const chat = chatMap.current[id];
+    if (chat)
+      update({
+        ...chat,
+        messages: chat.messages.map((m) =>
+          m.edits?.includes(edit)
+            ? { ...m, edits: m.edits.filter((item) => item !== edit) }
+            : m,
+        ),
+      });
+  };
+  const focusChat = (id: string) => {
+    patch({ current: id });
+    setPage("chat");
+    setMode("chat");
+  };
+  const newChat = (project?: string) => {
+    const chat = fresh(project);
+    update(chat);
+    focusChat(chat.id);
+    return chat;
+  };
+  const removeChat = (id: string) => {
+    if (!confirm("Удалить этот диалог и его вложения?")) return;
+    const copy = { ...chatMap.current };
+    delete copy[id];
+    chatMap.current = copy;
+    setChats(copy);
+    clearTimeout(timers.current.get(id));
+    timers.current.delete(id);
+    persist("db.remove", { kind: "chat", id });
+    if (id === settings.current.current) {
+      const next = sortAt(Object.values(copy))[0];
+      if (next) focusChat(next.id);
+      else newChat();
+    }
+  };
+  const projectChange = (p: Project) => {
+    setProjects((prev) => ({ ...prev, [p.id]: p }));
+    save("project", p.id, p);
+  };
+  const pickProject = async () => {
+    try {
+      const root = await rpc<string>("pick", { kind: "project" });
+      if (!root) return;
+      const found = Object.values(projects).find((p) => p.root === root);
+      const p = found || {
+        id: uid(),
+        name: root.split(/[\\/]/).at(-1) || root,
+        root,
+        instructions: "",
+      };
+      if (!found) projectChange(p);
+      const chat = sortAt(Object.values(chatMap.current)).find(
+        (c) => c.project === p.id,
+      );
+      if (chat) focusChat(chat.id);
+      else newChat(p.id);
+      patch({ panel: true });
+      return p.id;
+    } catch (e) {
+      warn(e);
+    }
+  };
+  const change = (cfg: Config, localPath?: string) => {
+    if (settings.current.configs[cfg.provider]?.baseUrl !== cfg.baseUrl) {
+      mapVersions.current[cfg.provider] =
+        (mapVersions.current[cfg.provider] || 0) + 1;
+      setModels((m) => ({ ...m, [cfg.provider]: undefined }));
+      setConnections((c) => ({ ...c, [cfg.provider]: undefined }));
+    }
+    const key =
+      cfg.provider === "builtin" ? localPath || engine.path || "" : "";
+    const generations =
+      key && cfg.model
+        ? { ...settings.current.generations, [key]: cfg }
+        : settings.current.generations;
+    patch({
+      configs: { ...settings.current.configs, [cfg.provider]: cfg },
+      generations,
+    });
+  };
+  const select = (provider: Provider) => patch({ provider });
+  const discover = async (cfg: Config) => {
+    const p = cfg.provider;
+    const version = (mapVersions.current[p] || 0) + 1;
+    mapVersions.current[p] = version;
+    setConnections((old) => ({ ...old, [p]: "Проверка…" }));
+    try {
+      const result = await rpc<{ models: Model[] }>("ai.models", {
+        ...cfg,
+        session: settings.current.current,
+      });
+      if (mapVersions.current[p] === version) {
+        setModels((m) => ({ ...m, [p]: result.models }));
+        setConnections((old) => ({
+          ...old,
+          [p]: result.models.length ? "Подключено" : "Нет моделей",
+        }));
+      }
+      return result.models;
+    } catch (e) {
+      if (mapVersions.current[p] === version)
+        setConnections((old) => ({ ...old, [p]: String(e) }));
+      throw e;
+    }
+  };
+  const network = async (value: boolean) => {
+    try {
+      if (
+        !value &&
+        !confirm(
+          "Разрешить сетевые подключения? Облачным провайдерам будут доступны только явно отправленные вами данные.",
+        )
+      )
+        return;
+      if (value) {
+        interrupted.current = true;
+        setOffline(true);
+      }
+      setOffline(await rpc<boolean>("network", { offline: value }));
+    } catch (e) {
+      warn(e);
+    }
+  };
+  const importModels = async (kind: "model" | "models") => {
+    try {
+      const path = await rpc<string>("pick", { kind });
+      if (!path) return;
+      const result = await rpc<{ models: LocalModel[] }>(
+        "engine.scan",
+        kind === "model" ? { path } : { dir: path },
+      );
+      if (!result.models.length)
+        throw Error("В этой папке не найдены подходящие файлы GGUF.");
+      patch({
+        local: mergeModels(settings.current.local, result.models),
+        active: result.models[0].path,
+        hidden: settings.current.hidden.filter(
+          (k) => !result.models.some((m) => m.path === k),
+        ),
+      });
+    } catch (e) {
+      warn(e);
+    }
+  };
+  const startDownload = async (url: string, sha256: string) => {
+    if (!confirm("Скачать модель на этот компьютер?\n" + url)) return;
+    try {
+      setDownload({ name: "Подключение…", bytes: 0, total: null });
+      const m = await rpc<LocalModel>("engine.download", { url, sha256 });
+      patch({
+        local: mergeModels(settings.current.local, [m]),
+        active: m.path,
+        hidden: settings.current.hidden.filter((k) => k !== m.path),
+      });
+    } catch (e) {
+      warn(e);
+    } finally {
+      setDownload(undefined);
+    }
+  };
+  const loadEngine = async (m: LocalModel) => {
+    setEngine((prev) => ({ ...prev, state: "loading", error: null }));
+    patch({ active: m.path });
+    try {
+      const opts = settings.current.profiles[m.path] || defaults;
+      const e = await rpc<EngineStatus>("engine.load", {
+        path: m.path,
+        ...opts,
+      });
+      setEngine(e);
+      if (e.state !== "ready") throw Error(e.error || "Модель не загружена");
+      const previous =
+        settings.current.generations[m.path] || initialConfigs.builtin;
+      const cfg = {
+        ...previous,
+        model: e.model || m.name,
+        context: e.context || opts.context,
+        ...(previous.model !== m.name
+          ? { supportsTools: undefined, reasoning: undefined }
+          : {}),
+      };
+      change(cfg, m.path);
+      select("builtin");
+      await discover(cfg);
+      return cfg;
+    } catch (e) {
+      setEngine(await rpc("engine.status"));
+      throw e;
+    }
+  };
+  const unload = async () => {
+    try {
+      const e = await rpc<EngineStatus>("engine.unload");
+      setEngine(e);
+      setModels((m) => ({ ...m, builtin: undefined }));
+      setConnections((old) => ({ ...old, builtin: undefined }));
+    } catch (e) {
+      warn(e);
+    }
+  };
+  useEffect(() => {
+    if (boot.current) return;
+    boot.current = true;
+    (async () => {
+      const db = await rpc("db.read");
+      const prefs = { ...initial, ...db.settings.main };
+      prefs.configs = { ...initialConfigs, ...prefs.configs };
+      const c: Record<string, Conversation> = {};
+      for (const row of Object.values(db.chat) as Conversation[])
+        c[row.id] = recovery(row);
+      if (!c[prefs.current]) {
+        const next = sortAt(Object.values(c))[0] || fresh();
+        c[next.id] = next;
+        prefs.current = next.id;
+        save("chat", next.id, next);
+      }
+      chatMap.current = c;
+      setChats(c);
+      setProjects(db.project);
+      setRuns(sortAt(Object.values(db.run) as Run[]));
+      setOffline(db.offline);
+      settings.current = prefs;
+      setS(prefs);
+      setLoaded(true);
+      if (!db.settings.main) save("settings", "main", prefs);
+      const saved = await rpc<Hardware[]>("db.samples", { limit: 300 });
+      setSamples((prev) => [...saved, ...prev].slice(-300));
+      const disk = await rpc<{ models: LocalModel[] }>("engine.scan");
+      const local = mergeModels(settings.current.local, disk.models).filter(
+        (m) => !settings.current.hidden.includes(m.path),
+      );
+      if (local.length) patch({ local });
+      for (const p of ["lmstudio", "ollama"] as const) {
+        const cfg = prefs.configs[p];
+        if (!cloud(cfg)) discover(cfg).catch(() => {});
+      }
+      const m = local.find((m) => m.path === prefs.active);
+      if (prefs.autoLoad && m && prefs.provider === "builtin")
+        await loadEngine(m);
+    })().catch(warn);
+  }, []);
+  useEffect(() => {
+    if (!loaded) return;
+    let mounted = true,
+      reading = false;
+    const tick = async () => {
+      if (reading) return;
+      reading = true;
+      try {
+        const sample = await rpc<Hardware>("monitor");
+        if (mounted) setSamples((v) => [...v.slice(-299), sample]);
+        const status = await rpc<EngineStatus>("engine.status");
+        if (mounted)
+          setEngine((prev) =>
+            prev.state === "loading" && status.state === "idle" ? prev : status,
+          );
+      } catch (e) {
+        warn(e);
+      } finally {
+        reading = false;
+      }
+    };
+    tick();
+    const id = setInterval(tick, 2000);
+    const off = listen<DownloadState>("engine-progress", (e) =>
+      setDownload(e.payload),
+    );
+    const closing = getCurrentWindow().onCloseRequested(async (e) => {
+      e.preventDefault();
+      if (
+        (working.current || download) &&
+        !confirm("Остановить текущую задачу и закрыть Black Core?")
+      )
+        return;
+      for (const [id, t] of timers.current) {
+        clearTimeout(t);
+        const c = chatMap.current[id];
+        if (c) save("chat", id, c);
+      }
+      await queue.current;
+      await getCurrentWindow().destroy();
+    });
+    return () => {
+      mounted = false;
+      clearInterval(id);
+      off.then((f) => f());
+      closing.then((f) => f());
+    };
+  }, [loaded, !!download]);
+  const setWorking = (v: boolean) => {
+    working.current = v;
+    setBusy(v);
+    if (v) interrupted.current = false;
+  };
+  const stop = async () => {
+    interrupted.current = true;
+    try {
+      await rpc("ai.cancel");
+      if (bench && engine.state === "loading") await unload();
+    } catch (e) {
+      warn(e);
+    }
+  };
+  const record = (r: Run) => {
+    setRuns((old) => [r, ...old]);
+    save("run", r.id, r);
+  };
+  const current = chats[s.current || ""] as Conversation | undefined;
+  const project = current?.project ? projects[current.project] : undefined;
+  const cfg = s.configs[s.provider];
+  const info = (cfg: Config) =>
+    models[cfg.provider]?.find((m) => m.id === cfg.model);
+  const supported = (cfg: Config) =>
+    info(cfg)?.tools ?? cfg.supportsTools ?? false;
+  const ready =
+    !!cfg.model && (cfg.provider !== "builtin" || engine.state === "ready");
+  const canEdit = !!project && ready && supported(cfg);
+  const effectiveMode = mode === "agent" && !canEdit ? "chat" : mode;
+  const prepare = (config: Config, model = info(config)) => ({
+    ...config,
+    cloudConfirmed: cloud(config),
+    context: ["builtin", "ollama"].includes(config.provider)
+      ? config.context
+      : (model?.context ?? null),
+    inputPrice: config.inputPrice ?? model?.inputPrice,
+    outputPrice: config.outputPrice ?? model?.outputPrice,
+  });
+  const send = async (chat: Conversation, onAccepted?: () => void) => {
+    if (working.current) return;
+    if (!ready) {
+      setPage(cfg.provider === "builtin" ? "library" : "connections");
+      return;
+    }
+    if (cloud(cfg) && offline) {
+      warn("Облако отключено в автономном режиме.");
+      return;
+    }
+
+    const user: Message = {
+      role: "user",
+      content: chat.draft?.trim() || "",
+      files: chat.files,
+      id: uid(),
+      at: Date.now(),
+    };
+    const id = uid();
+    const base = {
+      ...chat,
+      title:
+        chat.messages.length || chat.title !== "Новый чат"
+          ? chat.title
+          : user.content.split("\n")[0].slice(0, 65) ||
+            user.files?.[0]?.name ||
+            chat.title,
+      at: user.at,
+      messages: [...chat.messages, user],
+      draft: "",
+      files: [],
+    };
+    const messages = messagesFor(base, effectiveMode, project);
+    if (
+      messages.some((m) => "images" in m && m.images?.length) &&
+      info(cfg)?.vision === false
+    ) {
+      warn("Эта модель не принимает изображения. Выберите другую модель.");
+      return;
+    }
+    if (cloud(cfg)) {
+      const notices = [
+        "Отправить историю этого чата, вложения и инструкции проекта модели «" +
+          cfg.model +
+          "» через " +
+          (cfg.baseUrl || providers[cfg.provider]) +
+          "?",
+        unencryptedRemote(cfg) &&
+          "Сервер использует HTTP без шифрования. Данные могут быть прочитаны или изменены при передаче.",
+        cfg.provider === "opencode" && goTrainingNotice(info(cfg)),
+        cfg.provider === "opencode"
+          ? "OpenCode Go предназначен для разработки. При исчерпании квоты возможно списание с баланса."
+          : "Запрос может быть платным.",
+      ];
+      if (!confirm(notices.filter(Boolean).join("\n\n"))) return;
+    }
+    let answer: Message = {
+      id,
+      role: "assistant",
+      at: Date.now(),
+      content: "",
+      model: cfg.model,
+      pending: true,
+    };
+    const commit = (delay = 0) => {
+      const cur = chatMap.current[base.id] || base;
+      update(
+        {
+          ...cur,
+          messages: cur.messages.map((m) => (m.id === id ? answer : m)),
+        },
+        delay,
+      );
+    };
+    onAccepted?.();
+    setWorking(true);
+    update({ ...base, messages: [...base.messages, answer] });
+    let off: (() => void) | undefined;
+    try {
+      off = await listen<any>("delta", ({ payload: d }) => {
+        if (d.id !== id || !answer.pending) return;
+        answer = {
+          ...answer,
+          content: answer.content + d.text,
+          reasoning: (answer.reasoning || "") + (d.reasoning || ""),
+          stats: {
+            tps: d.tps,
+            outputTokens: d.outputTokens,
+            ttftMs: d.ttftMs,
+            durationMs: d.elapsedMs,
+          },
+        };
+        commit(800);
+      });
+      if (interrupted.current) throw Error("Генерация остановлена");
+      const r = await rpc("ai.chat", {
+        ...prepare(cfg),
+        id,
+        session: chat.id,
+        messages,
+        tools: effectiveMode === "agent" && canEdit,
+      });
+      answer = {
+        ...answer,
+        pending: false,
+        content: r.text,
+        reasoning: r.reasoning,
+        stats: r.stats,
+        cancelled: r.cancelled,
+        truncated: r.truncated,
+        edits: r.cancelled ? [] : r.edits,
+      };
+      record({
+        id,
+        at: user.at,
+        provider: cfg.provider,
+        model: cfg.model,
+        stats: r.stats,
+        cancelled: r.cancelled,
+      });
+      if (answer.edits?.length && settings.current.current === chat.id)
+        patch({ panel: true });
+      setConnections((old) => ({ ...old, [cfg.provider]: "Подключено" }));
+    } catch (e) {
+      answer = { ...answer, pending: false, error: String(e) };
+      setConnections((old) => ({ ...old, [cfg.provider]: String(e) }));
+    } finally {
+      off?.();
+      commit();
+      setWorking(false);
+    }
+  };
+  const benchmark = async (prompt: string, items: Config[]) => {
+    if (working.current) return;
+    if (items.some(cloud) && offline)
+      throw Error("Облачные сравнения недоступны автономно");
+    if (items.some((c) => c.provider === "opencode"))
+      throw Error(
+        "Go предназначен для работы с кодом. Синтетические тесты Go отключены.",
+      );
+    const insecure = [
+      ...new Set(items.filter(unencryptedRemote).map((c) => c.baseUrl)),
+    ];
+    if (
+      insecure.length &&
+      !confirm(
+        "При сравнении запрос уйдёт по HTTP без шифрования. Данные могут быть прочитаны или изменены при передаче.\n\n" +
+          insecure.join("\n") +
+          "\n\nПродолжить сравнение?",
+      )
+    )
+      return;
+    const batch = uid();
+    setWorking(true);
+    setBench(batch);
+    try {
+      for (const chosen of items) {
+        if (interrupted.current) break;
+        let c = chosen;
+        if (c.provider === "builtin") {
+          const m = s.local.find((x) => x.path === c.model);
+          if (!m) throw Error("Файл не найден в библиотеке");
+          c = await loadEngine(m);
+        }
+        if (interrupted.current) break;
+        const id = uid(),
+          at = Date.now();
+        const r = await rpc("ai.chat", {
+          ...prepare(c),
+          id,
+          session: id,
+          messages: [{ role: "user", content: prompt }],
+          tools: false,
+        });
+        record({
+          id,
+          at,
+          provider: c.provider,
+          model: c.model,
+          stats: r.stats,
+          cancelled: r.cancelled,
+          bench: batch,
+        });
+      }
+    } finally {
+      setBench("");
+      setWorking(false);
+    }
+  };
+  return {
+    s,
+    patch,
+    loaded,
+    offline,
+    network,
+    cfg,
+    canEdit,
+    ready,
+    mode: effectiveMode,
+    setMode,
+    page,
+    setPage,
+    notice,
+    setNotice,
+    warn,
+    engine,
+    download,
+    busy,
+    bench,
+    chats,
+    projects,
+    project,
+    current,
+    models,
+    connections,
+    discover,
+    select,
+    change,
+    samples,
+    runs,
+    stop,
+    send,
+    benchmark,
+    newChat,
+    focusChat,
+    removeChat,
+    projectChange,
+    pickProject,
+    update,
+    draft,
+    reviewed,
+    importModels,
+    startDownload,
+    loadEngine,
+    unload,
+  };
+}
