@@ -11,7 +11,12 @@ page.on("pageerror", (err) => {
   errors.push(err.message);
   console.error(err.message);
 });
-page.on("dialog", (d) => d.accept());
+const dialogs = [];
+let allowDialog = true;
+page.on("dialog", (d) => {
+  dialogs.push(d.message());
+  return allowDialog ? d.accept() : d.dismiss();
+});
 const snaps = ".local/screens";
 await fs.mkdir(snaps, { recursive: true });
 const shot = (name) => page.screenshot({ path: snaps + "/" + name + ".png" });
@@ -25,11 +30,83 @@ try {
     const name = url.pathname === "/" ? "/index.html" : url.pathname;
     return route.fulfill({ path: path.join(process.cwd(), "dist", name) });
   });
-  await page.addInitScript(() => {
+  const retryPrompt = "Сколько минут в двух часах?";
+  const prefix = "Расчёт\n\n~~~text\n2 ";
+  const middle = "× 60 =";
+  const ending = " 120\n~~~";
+  const fakeKey = "nvapi-offline-test-placeholder";
+  await page.addInitScript(({ prompt, prefix, middle, ending, fakeKey }) => {
     let key = 0,
       callbacks = {},
       events = {},
       db = { chat: {}, project: {}, run: {}, settings: {}, offline: true };
+    const continuing = location.search === "?continue";
+    if (location.search === "?nvidia") {
+      window.__nvidiaFixture = {
+        db,
+        hasKey: false,
+        leaked: false,
+        catalogs: [],
+        chats: [],
+      };
+    }
+    if (location.search === "?retry" || continuing) {
+      const path = "C:\\models\\Reasoner.gguf";
+      const config = {
+        provider: "builtin",
+        model: "Reasoner",
+        baseUrl: "",
+        context: 8192,
+        maxTokens: 2048,
+        reasoning: "on",
+      };
+      db.settings.main = {
+        current: "saved",
+        provider: "builtin",
+        active: path,
+        configs: { builtin: config },
+        generations: { [path]: { ...config } },
+        local: [
+          {
+            path,
+            name: config.model,
+            size: 1024 ** 3,
+            estimate: 2 * 1024 ** 3,
+          },
+        ],
+      };
+      const at = Date.now() - 60000;
+      db.chat.saved = {
+        id: "saved",
+        at,
+        title: "Незавершённый ответ",
+        messages: [
+          { id: "question", at, role: "user", content: prompt },
+          {
+            id: "partial",
+            at,
+            role: "assistant",
+            model: config.model,
+            content: continuing ? prefix : "",
+            reasoning: "Сначала переведу часы в минуты…",
+            truncated: true,
+            stats: { outputTokens: 2048 },
+          },
+        ],
+      };
+      window.__retryFixture = {
+        db,
+        calls: [],
+        engine: {
+          state: "ready",
+          model: config.model,
+          path,
+          context: config.context,
+          backend: "cpu",
+          log: [],
+        },
+      };
+    }
     const folder = {
       dir: "C:\\test",
       settings: db.settings,
@@ -60,6 +137,9 @@ try {
           return handler;
         }
         if (cmd !== "rpc") return;
+        const nv = window.__nvidiaFixture;
+        if (nv && op !== "ai.key" && JSON.stringify(data)?.includes(fakeKey))
+          nv.leaked = true;
         switch (op) {
           case "db.read":
             return structuredClone(db);
@@ -74,7 +154,7 @@ try {
           case "monitor":
             return { at: Date.now() };
           case "engine.status":
-            return { state: "idle", log: [] };
+            return window.__retryFixture?.engine ?? { state: "idle", log: [] };
           case "pick":
             if (data.kind === "models") return folder.dir;
             throw Error("Unexpected picker: " + data.kind);
@@ -117,8 +197,22 @@ try {
               warning: null,
             };
           case "ai.key":
+            if (nv && data.provider === "nvidia") {
+              if ("key" in data) nv.hasKey = data.key === fakeKey;
+              return { hasKey: nv.hasKey };
+            }
             return { hasKey: false };
           case "ai.models":
+            if (nv && data.provider === "nvidia") {
+              nv.catalogs.push(structuredClone(data));
+              if (db.offline) throw Error("NVIDIA unavailable");
+              return {
+                models: [
+                  { id: "vendor/test-model", name: "First" },
+                  { id: "nvidia/test-chat", name: "Second", context: 8192 },
+                ],
+              };
+            }
             return {
               models:
                 data.provider === "ollama"
@@ -132,6 +226,28 @@ try {
                   : [],
             };
           case "ai.chat":
+            if (nv) {
+              nv.chats.push(structuredClone(data));
+              if (db.offline || !nv.hasKey) throw Error("NVIDIA unavailable");
+            }
+            window.__retryFixture?.calls.push(structuredClone(data));
+            if (continuing) {
+              const attempt = window.__retryFixture.calls.length;
+              if (attempt === 1) throw Error("Не удалось продолжить ответ");
+              const text = attempt === 2 ? middle : ending;
+              events.delta({ payload: { id: data.id, text } });
+              // Pause before the final result so the test can inspect the stream.
+              if (attempt === 2)
+                await new Promise((resolve) => {
+                  window.__releaseChunk = resolve;
+                });
+              return {
+                text,
+                stats: { outputTokens: 4 },
+                truncated: attempt === 2,
+                edits: [],
+              };
+            }
             events.delta({ payload: { id: data.id, text: "Тестовый ответ" } });
             return {
               text: "Тестовый ответ\\n\\n~~~js\\nconst x = 1\\n~~~".replaceAll(
@@ -142,13 +258,14 @@ try {
               edits: [],
             };
           case "network":
+            db.offline = data.offline;
             return data.offline;
           default:
             throw Error(op);
         }
       },
     };
-  });
+  }, { prompt: retryPrompt, prefix, middle, ending, fakeKey });
   await page.goto("http://localhost:5173");
   await page.waitForLoadState("networkidle");
   await shot("home");
@@ -292,6 +409,180 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     "PASS. Frontend navigation, mocked IPC, dialog, markdown, code, rename, search and small widths.",
+  );
+
+  await page.setViewportSize({ width: 1366, height: 840 });
+  await page.goto("http://localhost:5173/?retry");
+  const retry = button("Повторить без рассуждений");
+  const resume = button("Продолжить ответ");
+  await retry.waitFor();
+  assert.equal(await resume.count(), 0);
+  assert.equal(
+    await page.evaluate(() => window.__retryFixture.calls.length),
+    0,
+  );
+  await retry.click();
+  await page.locator("article.assistant .snippet").waitFor();
+  assert.equal(await page.locator("article.user").count(), 1);
+  assert.equal(await page.locator("article.assistant").count(), 1);
+  assert.equal(await retry.count(), 0);
+
+  // Persist the current in-memory settings before checking both profiles.
+  await page.getByTitle("Панель проекта").click();
+  await page.waitForFunction(
+    () => window.__retryFixture.db.settings.main.panel,
+  );
+  const { calls, db, engine } = await page.evaluate(
+    () => window.__retryFixture,
+  );
+  assert.equal(calls.length, 1);
+  const [request] = calls;
+  assert.equal(request.provider, "builtin");
+  assert.equal(request.model, engine.model);
+  assert.equal(request.session, "saved");
+  assert.equal(request.reasoning, "off");
+  assert.equal(request.maxTokens, 2048);
+  assert.deepEqual(
+    request.messages
+      .filter((m) => m.role !== "system")
+      .map((m) => [m.role, m.content]),
+    [["user", retryPrompt]],
+  );
+  assert.equal(db.settings.main.configs.builtin.reasoning, "on");
+  assert.equal(db.settings.main.generations[engine.path].reasoning, "on");
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS. Retry without reasoning applies only to one builtin request.",
+  );
+
+  await page.goto("http://localhost:5173/?continue");
+  await resume.waitFor();
+  assert.equal(await retry.count(), 0);
+  await input.fill("Черновик");
+  assert.ok(await resume.isDisabled());
+  await input.fill("");
+  const checkSaved = async (count, content, truncated) => {
+    await page.waitForFunction((count) => {
+      const { calls, db } = window.__retryFixture;
+      return calls.length === count && !db.chat.saved.messages.at(-1).pending;
+    }, count);
+    const messages = await page.evaluate(
+      () => window.__retryFixture.db.chat.saved.messages,
+    );
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0].content, retryPrompt);
+    assert.equal(messages[1].role, "assistant");
+    assert.equal(messages[1].content, content);
+    assert.equal(!!messages[1].truncated, truncated);
+  };
+  await checkSaved(0, prefix, true);
+  await resume.click();
+  await checkSaved(1, prefix, true);
+  await resume.click();
+  const code = page.locator("article.assistant .snippet pre code");
+  await code.filter({ hasText: "2 × 60 =" }).waitFor();
+  assert.equal(await code.textContent(), "2 × 60 =");
+  await page.evaluate(() => window.__releaseChunk());
+  await checkSaved(2, prefix + middle, true);
+  await resume.click();
+  await checkSaved(3, prefix + middle + ending, false);
+  await resume.waitFor({ state: "detached" });
+  assert.equal(await code.textContent(), "2 × 60 = 120");
+  assert.equal(await page.locator("article.assistant").count(), 1);
+  assert.equal(await page.locator("article.user").count(), 1);
+  const resumed = await page.evaluate(() => window.__retryFixture);
+  assert.equal(resumed.calls.length, 3);
+  for (const [i, request] of resumed.calls.entries()) {
+    assert.equal(request.provider, "builtin");
+    assert.equal(request.model, resumed.engine.model);
+    assert.equal(request.session, "saved");
+    assert.equal(request.continueFinalMessage, true);
+    assert.equal(request.tools, false);
+    assert.deepEqual(
+      request.messages
+        .filter((m) => m.role !== "system")
+        .map((m) => [m.role, m.content]),
+      [
+        ["user", retryPrompt],
+        ["assistant", i === 2 ? prefix + middle : prefix],
+      ],
+    );
+  }
+  const saved = resumed.db.settings.main;
+  assert.equal(saved.configs.builtin.reasoning, "on");
+  assert.equal(saved.generations[resumed.engine.path].reasoning, "on");
+  assert.equal(saved.configs.builtin.maxTokens, 2048);
+  assert.deepEqual(errors, []);
+  console.log("PASS. Continuations preserve one reply across errors and limits.");
+
+  await page.goto("http://localhost:5173/?nvidia");
+  await page.locator(".nav button").nth(1).click();
+  await button("NVIDIA API").click();
+  const secret = page.locator("#cn-secret");
+  const check = button("Проверить подключение");
+  const offline = page.getByRole("switch", { name: "Офлайн-режим" });
+  assert.equal(await secret.getAttribute("type"), "password");
+  assert.ok(await button("Получить ключ NVIDIA").isDisabled());
+  assert.equal(await offline.getAttribute("aria-checked"), "true");
+  assert.ok(await check.isDisabled());
+  assert.equal(
+    await page.evaluate(() => window.__nvidiaFixture.catalogs.length),
+    0,
+  );
+  await offline.click();
+  await check.click();
+  await page
+    .getByLabel("Модель", { exact: true })
+    .selectOption("nvidia/test-chat");
+  assert.ok(await button("В чат").isDisabled());
+  assert.ok(await button("Получить ключ NVIDIA").isEnabled());
+  await secret.fill(fakeKey);
+  await button("Сохранить").click();
+  await page.getByText("Сохранён в Windows", { exact: true }).waitFor();
+  assert.equal(await secret.inputValue(), "");
+  assert.equal(await page.getByLabel("Модель", { exact: true }).inputValue(), "nvidia/test-chat");
+  assert.ok(await button("В чат").isEnabled());
+  await offline.click();
+  await page.locator(".back").click();
+  assert.match(await page.locator(".cloudline").innerText(), /NVIDIA API/);
+  await input.fill("Тест облачного чата");
+  await input.press("Enter");
+  await page
+    .getByRole("alert")
+    .filter({ hasText: /автономном режиме/ })
+    .waitFor();
+  await page.keyboard.press("Escape");
+  const sentChats = () => page.evaluate(() => window.__nvidiaFixture.chats.length);
+  assert.equal(await sentChats(), 0);
+  await page.getByTitle("Автономный режим", { exact: true }).click();
+  await page.getByTitle("Сеть разрешена", { exact: true }).waitFor();
+
+  // Refusing once must preserve the draft and never start a request.
+  dialogs.length = 0;
+  allowDialog = false;
+  await input.press("Enter");
+  assert.equal(dialogs.length, 1);
+  assert.ok(dialogs[0].includes("nvidia/test-chat"));
+  assert.equal(await input.inputValue(), "Тест облачного чата");
+  assert.equal(await sentChats(), 0);
+  allowDialog = true;
+  await input.press("Enter");
+  await page.locator("article.assistant .snippet").waitFor();
+  assert.equal(dialogs.length, 2);
+  const nv = await page.evaluate(() => window.__nvidiaFixture);
+  assert.equal(nv.catalogs.length, 1);
+  assert.equal(nv.chats.length, 1);
+  assert.equal(nv.chats[0].provider, "nvidia");
+  assert.equal(nv.chats[0].model, "nvidia/test-chat");
+  assert.equal(nv.chats[0].cloudConfirmed, true);
+  assert.equal(nv.chats[0].messages.at(-1).content, "Тест облачного чата");
+  assert.equal(nv.db.settings.main.configs.nvidia.model, "nvidia/test-chat");
+  assert.ok(!("key" in nv.chats[0]) && !("key" in nv.catalogs[0]));
+  assert.equal(nv.leaked, false);
+  assert.ok(!JSON.stringify(nv.db).includes(fakeKey));
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS. NVIDIA API key isolation, offline mode, catalog, model and chat confirmation.",
   );
 } finally {
   await browser.close();

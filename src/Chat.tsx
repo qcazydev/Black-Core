@@ -18,6 +18,7 @@ import {
   ClipboardList,
   Code2,
   Pencil,
+  Play,
   RotateCcw,
   FileCode2,
   ArrowDown,
@@ -28,6 +29,7 @@ import {
 import {
   cloud,
   type Config,
+  type Provider,
   num,
   type Stats,
   providers,
@@ -45,6 +47,9 @@ export type Message = {
   files?: Attachment[];
   edits?: Edit[];
   model?: string;
+  provider?: Provider;
+  continued?: boolean;
+  runId?: string;
   stats?: Stats;
   reasoning?: string;
   error?: string;
@@ -68,6 +73,24 @@ export type Project = {
   instructions: string;
 };
 export type Mode = "chat" | "plan" | "agent";
+export type SendAction = "send" | "direct" | "continue";
+
+export function interruptedReply(chat: Conversation, config: Config) {
+  const last = chat.messages.at(-1);
+  if (
+    config.provider === "builtin" &&
+    last?.role === "assistant" &&
+    (!last.provider || last.provider === "builtin") &&
+    last.model === config.model &&
+    last.truncated &&
+    !last.pending &&
+    !last.error &&
+    !last.edits?.length &&
+    chat.messages.at(-2)?.role === "user"
+  )
+    return last;
+}
+
 export const fresh = (project?: string): Conversation => ({
   id: uid(),
   title: "Новый чат",
@@ -224,7 +247,11 @@ type ChatProps = {
   mode: Mode;
   canEdit: boolean;
   setMode: (mode: Mode) => void;
-  send: (chat: Conversation, onAccepted?: () => void) => void;
+  send: (
+    chat: Conversation,
+    onAccepted?: () => void,
+    action?: SendAction,
+  ) => void;
   update: (changes: Pick<Conversation, "draft" | "files">) => void;
   stop: () => void;
   open: (
@@ -243,6 +270,7 @@ export default function Chat(p: ChatProps) {
   const attachments = c.files || [];
   const canRetry =
     editing == null && !c.draft?.trim() && attachments.length === 0;
+  const resumable = p.available ? interruptedReply(c, config) : undefined;
   const beforeEdit = useRef<Pick<Conversation, "draft" | "files">>({});
   useEffect(() => {
     setEditing(undefined);
@@ -288,7 +316,7 @@ export default function Chat(p: ChatProps) {
     setEditing(index);
     input.current?.focus();
   };
-  const retry = (index: number) => {
+  const retry = (index: number, direct = false) => {
     if (!canRetry || busy) return;
     const msg = c.messages[index - 1];
     if (!msg || msg.role !== "user") return;
@@ -297,12 +325,16 @@ export default function Chat(p: ChatProps) {
       !confirm("Повторить запрос и заменить следующие сообщения?")
     )
       return;
-    p.send({
-      ...c,
-      messages: c.messages.slice(0, index - 1),
-      draft: msg.content,
-      files: msg.files,
-    });
+    p.send(
+      {
+        ...c,
+        messages: c.messages.slice(0, index - 1),
+        draft: msg.content,
+        files: msg.files,
+      },
+      undefined,
+      direct ? "direct" : "send",
+    );
   };
   const attach = async () => {
     try {
@@ -363,6 +395,9 @@ export default function Chat(p: ChatProps) {
           <div className="reading">
             {c.messages.map((m, i) => {
               const ai = m.role === "assistant";
+              const thoughtOnly = !m.content.trim() && !!m.reasoning?.trim();
+              const localRetry = m === resumable && thoughtOnly;
+              const canContinue = m === resumable && !!m.content.trim();
               return (
                 <article key={m.id} className={ai ? "assistant" : "user"}>
                   <div className="msghead row">
@@ -425,8 +460,59 @@ export default function Chat(p: ChatProps) {
                         {m.error}
                       </div>
                     )}
-                    {m.cancelled && <small>Остановлено пользователем</small>}
-                    {m.truncated && <small>Достигнут предел ответа</small>}
+                    {m.cancelled && !m.truncated && (
+                      <small>Остановлено пользователем</small>
+                    )}
+                    {m.truncated && !m.pending && (
+                      <div className="reply-limit" role="status">
+                        <div>
+                          {m.cancelled
+                            ? "Продолжение остановлено. Текст сохранён."
+                            : thoughtOnly
+                              ? "Лимит токенов закончился на рассуждении. Модель не успела дать итоговый ответ."
+                              : canContinue
+                                ? `Достигнут лимит ответа. Можно дописать до ${num(config.maxTokens, 0)} токенов за раз.`
+                                : "Достигнут лимит токенов ответа. Текст может быть неполным."}
+                        </div>
+                        <div className="row">
+                          {canContinue && (
+                            <button
+                              className="primary"
+                              disabled={!canRetry || busy}
+                              title={
+                                canRetry
+                                  ? `Дописать до ${num(config.maxTokens, 0)} токенов в это сообщение`
+                                  : "Сначала завершите редактирование или отправьте черновик"
+                              }
+                              onClick={() =>
+                                p.send(c, () => setLocked(false), "continue")
+                              }
+                            >
+                              <Play /> Продолжить ответ
+                            </button>
+                          )}
+                          {localRetry && (
+                            <button
+                              disabled={!canRetry || busy}
+                              title={
+                                canRetry
+                                  ? "Только для этого запроса"
+                                  : "Сначала завершите редактирование или отправьте черновик"
+                              }
+                              onClick={() => retry(i, true)}
+                            >
+                              <RotateCcw /> Повторить без рассуждений
+                            </button>
+                          )}
+                          <button
+                            className="quiet"
+                            onClick={() => p.open("connections")}
+                          >
+                            Настройки генерации
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {!!m.edits?.length && (
                       <button
                         className="proposal"
@@ -440,6 +526,7 @@ export default function Chat(p: ChatProps) {
                   {m.stats && (
                     <div className="footstats">
                       {[
+                        m.continued && "Последнее продолжение",
                         m.stats.outputTokens != null &&
                           num(m.stats.outputTokens, 0, " ток."),
                         m.stats.tps != null &&

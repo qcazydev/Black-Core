@@ -908,6 +908,17 @@ main {
   padding: 0;
   color: #ddd;
 }
+.reply-limit {
+  margin: 12px 0;
+  padding-left: 12px;
+  border-left: 2px solid #bc9557;
+  color: #c9c9c9;
+  font-size: 13px;
+}
+.reply-limit .row {
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
 .prose .err {
   font-size: 13px;
   align-items: flex-start;

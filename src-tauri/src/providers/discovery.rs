@@ -82,6 +82,17 @@ fn builtin_info(model: &mut Value, props: &Value) {
     if caps["reasoning_effort_levels"].is_array() {
         model["reasoning"] = caps["reasoning_effort_levels"].clone();
     }
+    // llama.cpp lists effort levels separately from the template's boolean switch.
+    if field(props, "chat_template").contains("enable_thinking") {
+        if let Some(levels) = model["reasoning"].as_array_mut() {
+            if !levels
+                .iter()
+                .any(|s| s == "off" || s == "none" || s == "false")
+            {
+                levels.insert(0, json!("off"));
+            }
+        }
+    }
 }
 
 fn ollama_cloud(model: &str, data: &Value) -> bool {
@@ -243,8 +254,38 @@ fn usage(data: &Value) -> JsonResult {
     Ok(result)
 }
 
+// The public NVIDIA list also includes non-chat services. Most entries expose
+// only an ID, so keep unknown models selectable and allow manual IDs in the UI.
+fn nvidia_chat_candidate(id: &str, item: &Value) -> bool {
+    if let Some(endpoints) = item["supported_endpoints"].as_array() {
+        return endpoints
+            .iter()
+            .any(|v| v.as_str().is_some_and(|p| p.ends_with("chat/completions")));
+    }
+    let name = id
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !matches!(
+        field(item, "type"),
+        "embedding" | "embeddings" | "rerank" | "reranker"
+    ) && !matches!(
+        name.as_str(),
+        "nvclip" | "ai-synthetic-video-detector" | "gliner2-pii"
+    ) && !name.split(['-', '_']).any(|s| {
+        matches!(
+            s,
+            "embed" | "embedqa" | "embedding" | "embeddings" | "rerank" | "reranker"
+        )
+    })
+}
+
 fn catalog_item(provider: &str, item: &Value, props: Option<&Value>) -> Option<Value> {
-    let id = item["id"].as_str()?;
+    let id = item["id"].as_str()?.trim();
+    if id.is_empty() || (provider == "nvidia" && !nvidia_chat_candidate(id, item)) {
+        return None;
+    }
     if provider == "opencode"
         && (item["type"].as_str().is_some_and(|s| s != "chat")
             || item["go"]["unavailable_in_region"] == true)
@@ -252,6 +293,19 @@ fn catalog_item(provider: &str, item: &Value, props: Option<&Value>) -> Option<V
         return None;
     }
     let mut model = normalize(id, item);
+    if provider == "nvidia" && id == super::NVIDIA_QWEN4 {
+        // https://build.nvidia.com/qwen/qwen4-35b-a3b/apireference
+        for (key, value) in [
+            ("reasoning", json!(["off", "on"])),
+            ("tools", json!(true)),
+            ("vision", json!(true)),
+            ("context", json!(1_048_576)),
+        ] {
+            if model[key].is_null() || model[key].as_array().is_some_and(Vec::is_empty) {
+                model[key] = value;
+            }
+        }
+    }
     if provider == "opencode" {
         // An omitted field does not mean that training is disabled.
         model["training"] = json!(item["go"]["training"].as_bool());
@@ -316,6 +370,20 @@ pub(super) async fn load(server: &Server, op: &str) -> JsonResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_can_disable_thinking_independently_of_effort_levels() {
+        let mut m = normalize("local", &Value::Null);
+        let mut props = json!({"chat_template_caps":{"reasoning_effort_levels":["low","high"]}});
+        builtin_info(&mut m, &props);
+        assert_eq!(m["reasoning"], json!(["low", "high"]));
+        props["chat_template"] = json!("{% if enable_thinking %}...{% endif %}");
+        builtin_info(&mut m, &props);
+        assert_eq!(m["reasoning"], json!(["off", "low", "high"]));
+        props["chat_template_caps"]["reasoning_effort_levels"] = json!([]);
+        builtin_info(&mut m, &props);
+        assert_eq!(m["reasoning"], json!(["off"]));
+    }
 
     #[test]
     fn go_public_catalog_shape_and_training() {

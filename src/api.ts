@@ -8,6 +8,7 @@ export const providers = {
   ollama: "Ollama",
   compatible: "OpenAI-совместимый",
   opencode: "OpenCode Go",
+  nvidia: "NVIDIA API",
   openai: "OpenAI",
   anthropic: "Anthropic",
   gemini: "Google Gemini",
@@ -33,6 +34,7 @@ export type Config = {
   context: number;
   maxTokens: number;
   reasoning?: string;
+  limitReasoning?: boolean;
   inputPrice?: number;
   outputPrice?: number;
   supportsTools?: boolean;

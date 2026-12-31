@@ -255,7 +255,14 @@ impl Generation {
                 .map(PendingTool::proposal)
                 .collect::<Result<Vec<_>, _>>()?
         };
-        if !cancelled && self.text.is_empty() && edits.is_empty() && self.reasoning.is_empty() {
+        if !cancelled
+            && !self.truncated
+            // Prefill can end immediately at the model's end-of-turn token.
+            && data["continueFinalMessage"] != true
+            && self.text.is_empty()
+            && edits.is_empty()
+            && self.reasoning.is_empty()
+        {
             return Err("Модель завершила генерацию без ответа. Проверьте лимит токенов.".into());
         }
         Ok(
@@ -353,6 +360,35 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn already_complete_prefill_may_end_without_more_text() {
+        let mut generation = Generation::default();
+        generation.stop_reason("stop").unwrap();
+        let response = generation
+            .finish(&json!({"continueFinalMessage":true}), false)
+            .unwrap();
+        assert_eq!(response["truncated"], false);
+        assert_eq!(response["text"], "");
+        let mut ordinary = Generation::default();
+        ordinary.stop_reason("stop").unwrap();
+        assert!(ordinary.finish(&Value::Null, false).is_err());
+    }
+
+    #[test]
+    fn limit_without_visible_content_can_be_retried() {
+        for reasoning in ["", "partial"] {
+            let mut generation = Generation {
+                reasoning: reasoning.into(),
+                ..Default::default()
+            };
+            generation.stop_reason("length").unwrap();
+            let response = generation.finish(&Value::Null, false).unwrap();
+            assert_eq!(response["truncated"], true);
+            assert_eq!(response["text"], "");
+            assert_eq!(response["edits"], json!([]));
+        }
+    }
 
     #[test]
     fn arbitrary_utf8_chunk_boundaries() {

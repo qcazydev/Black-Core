@@ -343,7 +343,7 @@ function Sidebar({
         <Settings2 />
         Настройки
         <span className="fill" />
-        <span className="mono">1.0.1</span>
+        <span className="mono">1.0.4</span>
       </button>
     </aside>
   );
@@ -453,7 +453,7 @@ function Preferences({ a }: { a: Studio }) {
         <ChevronRight />
       </button>
       <h3>О приложении</h3>
-      <p>Black Core 1.0.1 · Windows x64 · llama.cpp</p>
+      <p>Black Core 1.0.4 · Windows x64 · llama.cpp</p>
       <p>
         История, вложения и настройки хранятся на компьютере в SQLite. Ключи API
         сохраняются отдельно в диспетчере учётных данных Windows. Измерения
@@ -518,7 +518,8 @@ function App() {
     latest?.model === cfg.model &&
     (!latest?.stats ||
       latest.pending ||
-      a.runs.find((r) => r.id === latest.id)?.provider === cfg.provider)
+      a.runs.find((r) => r.id === (latest.runId ?? latest.id))?.provider ===
+        cfg.provider)
       ? latest?.stats
       : undefined;
   const state =
@@ -531,7 +532,9 @@ function App() {
         }[engine.state]
       : cloud(cfg) && a.offline
         ? "Автономно"
-        : a.connections[cfg.provider] || "Не проверено";
+        : cfg.provider === "nvidia" && a.nvidiaKey === false
+          ? "Нужен ключ API"
+          : a.connections[cfg.provider] || "Не проверено";
   const online = state === "Подключено";
   const modal = !!rename || !!project || modelsOpen;
   const dismiss = () => {
@@ -799,6 +802,7 @@ function App() {
                 offline={a.offline}
                 onNetwork={a.network}
                 onLibrary={() => a.setPage("library")}
+                onChat={() => a.setPage("chat")}
                 onError={a.warn}
               />
             )}

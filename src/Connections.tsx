@@ -41,13 +41,14 @@ type Props = {
   offline: boolean;
   onNetwork: (offline: boolean) => void;
   onLibrary: () => void;
+  onChat: () => void;
   onError: (message: string) => void;
 };
 
 const groups: [string, Provider[]][] = [
   ["На компьютере", ["builtin"]],
   ["Серверы", ["lmstudio", "ollama", "compatible"]],
-  ["Облако", ["opencode", "openai", "anthropic", "gemini"]],
+  ["Облако", ["opencode", "nvidia", "openai", "anthropic", "gemini"]],
 ];
 const effortNames: Record<string, string> = {
   off: "Выключены",
@@ -71,6 +72,8 @@ type Quota = Record<
 const cloudInfo: Partial<Record<Provider, string>> = {
   opencode:
     "Для задач программирования нужен ключ OpenCode Console с доступом к Go. Все модели расходуют общую квоту.",
+  nvidia:
+    "Модели работают в облаке NVIDIA. Список доступен без ключа. Для чата сохраните ключ с build.nvidia.com и выберите модель.",
   openai:
     "Для генерации используется OpenAI Responses. Укажите ключ проекта с доступом к нужной модели.",
   anthropic: "Используйте ключ Anthropic Console с доступом к Messages API.",
@@ -171,11 +174,16 @@ function Generation({
   const customEffort =
     !model?.reasoning?.length &&
     ["openai", "compatible", "gemini", "anthropic"].includes(cfg.provider);
-  const levels = customEffort
-    ? cfg.provider === "gemini"
-      ? ["minimal", "low", "medium", "high"]
-      : ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-    : (model?.reasoning ?? []);
+  const nvidiaQwen =
+    cfg.provider === "nvidia" && cfg.model === "qwen/qwen4-35b-a3b";
+  const levels = nvidiaQwen
+    ? ["off", "on"]
+    : customEffort
+      ? cfg.provider === "gemini"
+        ? ["minimal", "low", "medium", "high"]
+        : ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+      : (model?.reasoning ?? []);
+  const direct = ["off", "none", "false"].includes(cfg.reasoning || "");
   return (
     <>
       <section className="cn-block">
@@ -184,7 +192,7 @@ function Generation({
           <Setting
             label="Температура"
             optional
-            max={cfg.provider === "anthropic" ? 1 : 2}
+            max={cfg.provider === "anthropic" || nvidiaQwen ? 1 : 2}
             value={cfg.temperature}
             onCommit={(temperature) => change({ temperature })}
           />
@@ -226,12 +234,36 @@ function Generation({
               </option>
               {levels.map((s) => (
                 <option key={s} value={s}>
-                  {effortNames[s] ?? s}
+                  {(cfg.provider === "builtin" || nvidiaQwen) && s === "off"
+                    ? "Без рассуждений"
+                    : (effortNames[s] ?? s)}
                 </option>
               ))}
             </select>
           </label>
         </div>
+        {cfg.provider === "builtin" && (
+          <div>
+            {!direct && (
+              <label className="cn-confirm">
+                <input
+                  type="checkbox"
+                  checked={cfg.limitReasoning !== false}
+                  onChange={(e) => change({ limitReasoning: e.target.checked })}
+                />
+                Ограничивать рассуждение половиной лимита ответа
+              </label>
+            )}
+            <p className="cn-note">
+              {direct
+                ? "Модель получит запрос без этапа рассуждения."
+                : cfg.limitReasoning === false
+                  ? "Рассуждение и итоговый текст расходуют общий лимит ответа."
+                  : `На рассуждение отводится до ${Math.floor(cfg.maxTokens / 2)} токенов из ${cfg.maxTokens}, если шаблон модели поддерживает ограничение.`}{" "}
+              Окно контекста задаёт объём всей переписки вместе с ответом.
+            </p>
+          </div>
+        )}
         <p className="cn-note">
           Оставьте температуру и Top-p пустыми для настроек провайдера.
           {customEffort &&
@@ -373,6 +405,7 @@ function Connection(props: Props) {
   const cfg = configs[selected];
   const builtin = selected === "builtin";
   const go = selected === "opencode";
+  const nvidia = selected === "nvidia";
   const remote = cloud(cfg);
   const editable = ["lmstudio", "ollama", "compatible"].includes(selected);
   const [address, setAddress] = useState(cfg.baseUrl);
@@ -397,7 +430,7 @@ function Connection(props: Props) {
   const change = (patch: Partial<Config>) => onChange({ ...cfg, ...patch });
   const blocked =
     (offline && remote) ||
-    (!editable && !go && hasKey === false) ||
+    (!editable && !go && !nvidia && hasKey === false) ||
     edited ||
     keyBusy;
   const connection = { provider: selected, baseUrl: cfg.baseUrl };
@@ -469,6 +502,7 @@ function Connection(props: Props) {
         key,
       });
       setHasKey(result.hasKey);
+      if (nvidia) return;
       setQuota(null);
       setQuotaError("");
       setInfo("");
@@ -518,9 +552,11 @@ function Connection(props: Props) {
       setStale(false);
       setInfo(
         available.length
-          ? (go && !hasKey
-              ? "Общедоступный каталог. Чат-моделей — "
-              : "Сервер ответил. Найдено моделей — ") + available.length
+          ? (nvidia
+              ? "Публичный каталог NVIDIA. Моделей — "
+              : go && !hasKey
+                ? "Общедоступный каталог. Чат-моделей — "
+                : "Сервер ответил. Найдено моделей — ") + available.length
           : "Сервер ответил. Список моделей пуст.",
       );
       if (available.length) {
@@ -583,6 +619,25 @@ function Connection(props: Props) {
           <section className="cn-block">
             {cloudInfo[selected] && (
               <p className="cn-description">{cloudInfo[selected]}</p>
+            )}
+            {nvidia && (
+              <div className="cn-row">
+                <button
+                  className="cn-link"
+                  disabled={offline}
+                  title={
+                    offline
+                      ? "Сначала выключите офлайн-режим"
+                      : "Открыть build.nvidia.com в браузере"
+                  }
+                  onClick={() =>
+                    void rpc("nvidia.keys").catch((e) => onError(String(e)))
+                  }
+                >
+                  Получить ключ NVIDIA <ArrowUpRight />
+                </button>
+                <span className="cn-note mono">integrate.api.nvidia.com</span>
+              </div>
             )}
             {editable && (
               <div className="cn-group">
@@ -728,7 +783,10 @@ function Connection(props: Props) {
               <span className="cn-note" aria-live="polite">
                 {offline && remote
                   ? "Отключите офлайн-режим для проверки."
-                  : info || "Без запроса к модели"}
+                  : info ||
+                    (nvidia
+                      ? "Проверяется доступность каталога. Ключ проверяется при отправке сообщения."
+                      : "Без запроса к модели")}
               </span>
             </div>
             {failure && (
@@ -773,7 +831,11 @@ function Connection(props: Props) {
                   className="mono"
                   value={draft}
                   aria-label="Идентификатор модели"
-                  placeholder="Идентификатор модели"
+                  placeholder={
+                    nvidia
+                      ? "Например, qwen/qwen4-35b-a3b"
+                      : "Идентификатор модели"
+                  }
                   disabled={busy || edited}
                   spellCheck={false}
                   onChange={(e) => setDraft(e.target.value)}
@@ -811,6 +873,24 @@ function Connection(props: Props) {
                   </option>
                 ))}
               </select>
+            )}
+            {nvidia && cfg.model && (
+              <div className="cn-row">
+                <span className="cn-note">
+                  {!hasKey
+                    ? "Для отправки сообщений сохраните ключ NVIDIA."
+                    : offline
+                      ? "Для чата выключите офлайн-режим."
+                      : "Доступ к выбранной модели зависит от вашей учётной записи NVIDIA."}
+                </span>
+                <button
+                  className="cn-control primary"
+                  disabled={!hasKey || offline || busy}
+                  onClick={props.onChat}
+                >
+                  В чат <ChevronRight />
+                </button>
+              </div>
             )}
           </section>
         </>

@@ -21,6 +21,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
 type JsonResult = Result<Value, String>;
+const NVIDIA_QWEN4: &str = "qwen/qwen4-35b-a3b";
 type Running = HashMap<String, watch::Sender<bool>>;
 static RUNNING: LazyLock<Mutex<Running>> = LazyLock::new(Mutex::default);
 
@@ -70,6 +71,7 @@ fn endpoint(provider: &str, user_url: &str) -> Result<(String, bool), String> {
         "openai" => "https://api.openai.com/v1",
         "anthropic" => "https://api.anthropic.com/v1",
         "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "nvidia" => "https://integrate.api.nvidia.com/v1",
         "opencode" => "https://opencode.ai/inference/go",
         _ => return Err("Неизвестный провайдер.".into()),
     };
@@ -134,15 +136,21 @@ impl Server {
         if remote && op == "ai.chat" && data["cloudConfirmed"] != true {
             return Err("Подтвердите отправку диалога и вложений на удалённый сервер.".into());
         }
-        let key = if provider == "builtin" {
+        let public_catalog = matches!(provider, "opencode" | "nvidia") && op == "ai.models";
+        let key = if provider == "nvidia" && public_catalog {
+            // NVIDIA publishes its catalog anonymously. Never send a key just to browse.
+            String::new()
+        } else if provider == "builtin" {
             internal_key
         } else {
             credentials::read(provider, &base)?.unwrap_or_default()
         };
-        let public_catalog = provider == "opencode" && op == "ai.models";
         if !public_catalog
             && key.is_empty()
-            && matches!(provider, "openai" | "anthropic" | "gemini" | "opencode")
+            && matches!(
+                provider,
+                "openai" | "anthropic" | "gemini" | "opencode" | "nvidia"
+            )
         {
             return Err("Сначала сохраните ключ API в настройках подключения.".into());
         }
@@ -191,16 +199,25 @@ impl Server {
         if self.provider == "opencode" && !self.session.is_empty() {
             req = req.header("x-opencode-session", &self.session);
         }
+        if self.provider == "nvidia" && path == "/chat/completions" {
+            req = req.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
         req
     }
 
     fn error(&self, code: u16, payload: &Value) -> String {
         let title = match code {
             400 | 422 => "Проверьте параметры модели и размер контекста",
+            401 if self.provider == "nvidia" => {
+                "NVIDIA отклонила ключ. Проверьте его в разделе «Подключения → NVIDIA API»"
+            }
             401 => "Ключ API отсутствует или отклонён",
             402 => "Недостаточно средств",
             403 if self.provider == "opencode" => {
                 "Проверьте подписку Go и разрешения рабочего пространства"
+            }
+            403 if self.provider == "nvidia" => {
+                "NVIDIA не разрешила доступ. Проверьте доступность модели для вашей учётной записи"
             }
             403 => "Сервер отклонил доступ",
             404 | 410 => "Модель или адрес API не найдены",

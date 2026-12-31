@@ -91,6 +91,122 @@ async fn go_live_catalog() {
 }
 
 #[test]
+fn nvidia_requires_network_and_explicit_chat_consent() {
+    let input = json!({"provider":"nvidia","baseUrl":"http://localhost:1234"});
+    assert_eq!(
+        endpoint("nvidia", "http://localhost:1234").unwrap(),
+        ("https://integrate.api.nvidia.com/v1".to_owned(), true)
+    );
+    for op in ["ai.models", "ai.chat"] {
+        assert!(Server::new(&input, true, op)
+            .err()
+            .unwrap()
+            .contains("Офлайн"));
+    }
+    assert!(Server::new(&input, false, "ai.chat")
+        .err()
+        .unwrap()
+        .contains("Подтвердите"));
+    let catalog = Server::new(&input, false, "ai.models").unwrap();
+    assert!(catalog.key.is_empty());
+    let req = catalog.request(Method::GET, "/models").build().unwrap();
+    assert_eq!(
+        req.url().as_str(),
+        "https://integrate.api.nvidia.com/v1/models"
+    );
+    assert!(req.headers().get("authorization").is_none());
+}
+
+#[tokio::test]
+#[ignore = "Reads the public NVIDIA catalog without a key or a generation request"]
+async fn nvidia_live_catalog() {
+    let catalog = Server::new(&json!({"provider":"nvidia"}), false, "ai.models").unwrap();
+    assert!(catalog.remote && catalog.key.is_empty());
+    let value = discovery::load(&catalog, "ai.models").await.unwrap();
+    let list = value["models"].as_array().unwrap();
+    assert!(!list.is_empty());
+    eprintln!(
+        "NVIDIA catalog: {} candidate models, Qwen4 present: {}",
+        list.len(),
+        list.iter().any(|m| m["id"] == NVIDIA_QWEN4)
+    );
+}
+
+#[tokio::test]
+async fn nvidia_model_list_and_stream() {
+    let (url, catalog) = fixture(
+        "200 OK",
+        json!({"data":[
+            {"id":"nvidia/nv-embedqa-mistral-7b-v2"},
+            {"id":"nvidia/ai-synthetic-video-detector"},
+            {"id":"nvidia/unknown","supported_endpoints":["/v1/embeddings"]},
+            {"id":"vendor/new-chat"},
+            {"id":NVIDIA_QWEN4},{"id":NVIDIA_QWEN4}
+        ]})
+        .to_string(),
+    )
+    .await;
+    let api = server(format!("{url}/v1"), "nvidia", String::new());
+    let list = discovery::load(&api, "ai.models").await.unwrap();
+    assert!(catalog.await.unwrap().starts_with("GET /v1/models "));
+    assert_eq!(list["models"].as_array().unwrap().len(), 2);
+    assert_eq!(list["models"][0]["reasoning"], json!(["off", "on"]));
+    assert_eq!(list["models"][0]["tools"], true);
+    assert_eq!(list["models"][1]["id"], "vendor/new-chat");
+
+    let events = sse(vec![
+        json!({"choices":[{"delta":{"reasoning_content":"мысль"}}]}),
+        json!({"choices":[{"delta":{"content":"Тест "}}]}),
+        json!({"choices":[{"delta":{"content":"готов"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":5}}),
+    ]) + "data: [DONE]\n\n";
+    let (url, wire) = fixture("200 OK", events).await;
+    let api = server(format!("{url}/v1"), "nvidia", "test-token".into());
+    let mut input = json!({"id":"test","model":NVIDIA_QWEN4, "maxTokens":4096,
+        "reasoning":"on","messages":[{"role":"user","content":"Тест"}]});
+    let (_tx, rx) = watch::channel(false);
+    let reply = chat(&api, &input, rx, |_| {}).await.unwrap();
+    assert_eq!(reply["text"], "Тест готов");
+    assert_eq!(reply["reasoning"], "мысль");
+    assert_eq!(reply["stats"]["outputTokens"], 5);
+    let request = wire.await.unwrap();
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    let head = head.to_ascii_lowercase();
+    assert!(head.starts_with("post /v1/chat/completions "));
+    assert!(head.contains("authorization: bearer test-token"));
+    assert!(head.contains("accept: text/event-stream"));
+    assert!(!head.contains("x-opencode-session"));
+    let payload: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["model"], NVIDIA_QWEN4);
+    assert_eq!(payload["stream"], true);
+    assert_eq!(payload["max_tokens"], 4096);
+    assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
+    for key in [
+        "input",
+        "stream_options",
+        "reasoning_effort",
+        "reasoning_budget_tokens",
+        "timings_per_token",
+    ] {
+        assert!(payload.get(key).is_none());
+    }
+    input["reasoning"] = "off".into();
+    assert_eq!(
+        requests::body("nvidia", &input).unwrap()["chat_template_kwargs"]["enable_thinking"],
+        false
+    );
+    input["model"] = "vendor/other".into();
+    input["reasoning"] = Value::Null;
+    assert!(requests::body("nvidia", &input)
+        .unwrap()
+        .get("chat_template_kwargs")
+        .is_none());
+    assert!(!api
+        .error(401, &json!({"message":"test-token"}))
+        .contains("test-token"));
+}
+
+#[test]
 fn endpoint_policy() {
     assert_eq!(
         endpoint("lmstudio", "http://localhost:1234").unwrap(),

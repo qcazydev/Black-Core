@@ -134,6 +134,32 @@ fn stop_tasks() {
     engine::cancel_download();
     workspace::stop_all();
 }
+
+// Open only this fixed public page. The WebView cannot supply a URL or parameters.
+fn nvidia_keys() -> Result<Value, String> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    if is_offline() {
+        return Err("Сначала выключите офлайн-режим.".into());
+    }
+    let url = windows_sys::core::w!("https://build.nvidia.com/settings/api-keys");
+    // SAFETY: URL and verb are static, null-terminated UTF-16 literals.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::core::w!("open"),
+            url,
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err("Откройте https://build.nvidia.com/settings/api-keys в браузере.".into());
+    }
+    Ok(Value::Null)
+}
+
 #[tauri::command]
 async fn rpc(app: AppHandle, op: String, data: Value) -> Result<Value, String> {
     let offline = OFFLINE.load(Ordering::SeqCst);
@@ -174,6 +200,7 @@ async fn rpc(app: AppHandle, op: String, data: Value) -> Result<Value, String> {
                 db.sample(&sample)?;
                 Ok(sample)
             }
+            "nvidia.keys" => nvidia_keys(),
             "pick" => pick(&app, data["kind"].as_str().unwrap_or_default()),
             "export" => save_file(data),
             _ if op.starts_with("db.") => db.call(&op, &data),

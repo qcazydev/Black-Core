@@ -21,12 +21,14 @@ import {
 } from "./api";
 import {
   fresh,
+  interruptedReply,
   messagesFor,
   type Edit,
   type Message,
   type Conversation,
   type Project,
   type Mode,
+  type SendAction,
 } from "./Chat";
 import { defaults, type DownloadState } from "./Library";
 import {
@@ -82,16 +84,41 @@ const idle: EngineStatus = {
 };
 const sortAt = <T extends { at: number }>(items: T[]) =>
   items.toSorted((a, b) => b.at - a.at);
+function submitDraft(chat: Conversation, at: number): Conversation {
+  const user: Message = {
+    role: "user",
+    content: chat.draft?.trim() || "",
+    files: chat.files,
+    id: uid(),
+    at,
+  };
+  return {
+    ...chat,
+    at,
+    title:
+      chat.messages.length || chat.title !== "Новый чат"
+        ? chat.title
+        : user.content.split("\n")[0].slice(0, 65) ||
+          user.files?.[0]?.name ||
+          chat.title,
+    messages: [...chat.messages, user],
+    draft: "",
+    files: [],
+  };
+}
+
 const recovery = (chat: Conversation) => ({
   ...chat,
   messages: chat.messages.map((m) =>
-    m.pending
-      ? {
-          ...m,
-          pending: false,
-          error: "Работа прервана при закрытии приложения.",
-        }
-      : m,
+    m.pending && m.continued
+      ? { ...m, pending: false, truncated: true, cancelled: true }
+      : m.pending
+        ? {
+            ...m,
+            pending: false,
+            error: "Работа прервана при закрытии приложения.",
+          }
+        : m,
   ),
 });
 export function useStudio() {
@@ -99,6 +126,7 @@ export function useStudio() {
   const [notice, setNotice] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [offline, setOffline] = useState(true);
+  const [nvidiaKey, setNvidiaKey] = useState<boolean | null>(null);
   const [s, setS] = useState(initial);
   const [engine, setEngine] = useState<EngineStatus>(idle);
   const [folders, setFolders] = useState<LibraryFolders>({
@@ -264,7 +292,11 @@ export function useStudio() {
         setModels((m) => ({ ...m, [p]: result.models }));
         setConnections((old) => ({
           ...old,
-          [p]: result.models.length ? "Подключено" : "Нет моделей",
+          [p]: !result.models.length
+            ? "Нет моделей"
+            : p === "nvidia"
+              ? "Каталог загружен"
+              : "Подключено",
         }));
       }
       return result.models;
@@ -550,6 +582,26 @@ export function useStudio() {
   const current = chats[s.current || ""] as Conversation | undefined;
   const project = current?.project ? projects[current.project] : undefined;
   const cfg = s.configs[s.provider];
+  useEffect(() => {
+    if (s.provider !== "nvidia" || page !== "chat") {
+      setNvidiaKey(null);
+      return;
+    }
+    let active = true;
+    rpc<{ hasKey: boolean }>("ai.key", { provider: "nvidia" })
+      .then(({ hasKey }) => {
+        if (active) setNvidiaKey(hasKey);
+      })
+      .catch((e) => {
+        if (active) {
+          setNvidiaKey(false);
+          warn(e);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [s.provider, page]);
   const info = (cfg: Config) =>
     models[cfg.provider]?.find((m) => m.id === cfg.model);
   const supported = (cfg: Config) =>
@@ -567,8 +619,13 @@ export function useStudio() {
     inputPrice: config.inputPrice ?? model?.inputPrice,
     outputPrice: config.outputPrice ?? model?.outputPrice,
   });
-  const send = async (chat: Conversation, onAccepted?: () => void) => {
+  const send = async (
+    chat: Conversation,
+    onAccepted?: () => void,
+    action: SendAction = "send",
+  ) => {
     if (working.current) return;
+    if (action !== "send" && cfg.provider !== "builtin") return;
     if (!ready) {
       setPage(cfg.provider === "builtin" ? "library" : "connections");
       return;
@@ -577,29 +634,35 @@ export function useStudio() {
       warn("Облако отключено в автономном режиме.");
       return;
     }
+    if (cfg.provider === "nvidia" && !nvidiaKey) {
+      if (nvidiaKey === false) setPage("connections");
+      warn(
+        nvidiaKey == null
+          ? "Проверяем наличие ключа NVIDIA в Windows."
+          : "Сохраните ключ NVIDIA API. Черновик останется в чате.",
+      );
+      return;
+    }
 
-    const user: Message = {
-      role: "user",
-      content: chat.draft?.trim() || "",
-      files: chat.files,
-      id: uid(),
-      at: Date.now(),
-    };
+    const previous =
+      action === "continue" ? interruptedReply(chat, cfg) : undefined;
+    if (
+      action === "continue" &&
+      (!previous?.content.trim() ||
+        chat.draft?.trim() ||
+        chat.files?.length ||
+        engine.model !== cfg.model ||
+        chatMap.current[chat.id]?.messages.at(-1) !== previous)
+    )
+      return;
+    const at = Date.now();
     const id = uid();
-    const base = {
-      ...chat,
-      title:
-        chat.messages.length || chat.title !== "Новый чат"
-          ? chat.title
-          : user.content.split("\n")[0].slice(0, 65) ||
-            user.files?.[0]?.name ||
-            chat.title,
-      at: user.at,
-      messages: [...chat.messages, user],
-      draft: "",
-      files: [],
-    };
-    const messages = messagesFor(base, effectiveMode, project);
+    const base = previous ? { ...chat, at } : submitDraft(chat, at);
+    const messages = messagesFor(
+      base,
+      previous ? "chat" : effectiveMode,
+      project,
+    );
     if (
       messages.some((m) => "images" in m && m.images?.length) &&
       info(cfg)?.vision === false
@@ -623,27 +686,44 @@ export function useStudio() {
       ];
       if (!confirm(notices.filter(Boolean).join("\n\n"))) return;
     }
-    let answer: Message = {
-      id,
-      role: "assistant",
-      at: Date.now(),
-      content: "",
-      model: cfg.model,
-      pending: true,
-    };
+    let answer: Message = previous
+      ? {
+          ...previous,
+          provider: cfg.provider,
+          continued: true,
+          runId: id,
+          pending: true,
+          cancelled: false,
+          stats: undefined,
+        }
+      : {
+          id,
+          role: "assistant",
+          at: Date.now(),
+          content: "",
+          provider: cfg.provider,
+          model: cfg.model,
+          pending: true,
+        };
     const commit = (delay = 0) => {
       const cur = chatMap.current[base.id] || base;
       update(
         {
           ...cur,
-          messages: cur.messages.map((m) => (m.id === id ? answer : m)),
+          messages: cur.messages.map((m) => (m.id === answer.id ? answer : m)),
         },
         delay,
       );
     };
     onAccepted?.();
     setWorking(true);
-    update({ ...base, messages: [...base.messages, answer] });
+    update({
+      ...base,
+      messages: [
+        ...(previous ? base.messages.slice(0, -1) : base.messages),
+        answer,
+      ],
+    });
     let off: (() => void) | undefined;
     try {
       off = await listen<any>("delta", ({ payload: d }) => {
@@ -664,24 +744,33 @@ export function useStudio() {
       if (interrupted.current) throw Error("Генерация остановлена");
       const r = await rpc("ai.chat", {
         ...prepare(cfg),
+        ...(action === "direct" ? { reasoning: "off" } : {}),
+        ...(previous ? { continueFinalMessage: true } : {}),
         id,
         session: chat.id,
         messages,
-        tools: effectiveMode === "agent" && canEdit,
+        tools: !previous && effectiveMode === "agent" && canEdit,
       });
       answer = {
         ...answer,
         pending: false,
-        content: r.text,
-        reasoning: r.reasoning,
+        content: (previous?.content ?? "") + r.text,
+        reasoning: previous ? previous.reasoning : r.reasoning,
         stats: r.stats,
         cancelled: r.cancelled,
-        truncated: r.truncated,
-        edits: r.cancelled ? [] : r.edits,
+        truncated: r.truncated || (!!previous && r.cancelled),
+        edits: previous || r.cancelled ? [] : r.edits,
       };
+      if (previous && !r.text && !r.cancelled) {
+        warn(
+          r.truncated
+            ? "Модель не смогла продолжить. Проверьте свободное место в окне контекста."
+            : "Модель завершила ответ без нового текста.",
+        );
+      }
       record({
         id,
-        at: user.at,
+        at,
         provider: cfg.provider,
         model: cfg.model,
         stats: r.stats,
@@ -691,7 +780,16 @@ export function useStudio() {
         patch({ panel: true });
       setConnections((old) => ({ ...old, [cfg.provider]: "Подключено" }));
     } catch (e) {
-      answer = { ...answer, pending: false, error: String(e) };
+      if (previous) {
+        // Never mark the existing answer as failed. Failed messages are excluded from history.
+        answer =
+          answer.content === previous.content
+            ? previous
+            : { ...answer, pending: false, truncated: true };
+        warn(e);
+      } else {
+        answer = { ...answer, pending: false, error: String(e) };
+      }
       setConnections((old) => ({ ...old, [cfg.provider]: String(e) }));
     } finally {
       off?.();
@@ -761,6 +859,7 @@ export function useStudio() {
     patch,
     loaded,
     offline,
+    nvidiaKey,
     network,
     cfg,
     canEdit,

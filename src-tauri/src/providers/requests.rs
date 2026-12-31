@@ -158,13 +158,31 @@ pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
     let model = field(data, "model");
     let reasoning = field(data, "reasoning");
     let (system, mut msgs) = messages(data, provider)?;
+    let continuing = data["continueFinalMessage"] == true;
+    if continuing {
+        if provider != "builtin" || data["tools"] == true {
+            return Err("Продолжение доступно для локального текста без инструментов.".into());
+        }
+        let last = data["messages"].as_array().and_then(|v| v.last());
+        if !last.is_some_and(|m| m["role"] == "assistant" && !field(m, "content").is_empty()) {
+            return Err("Нет текста ответа для продолжения.".into());
+        }
+    }
+    let nvidia_qwen = provider == "nvidia" && model == super::NVIDIA_QWEN4;
     let temperature = number(
         data,
         "temperature",
         0.,
-        if provider == "anthropic" { 1. } else { 2. },
+        if provider == "anthropic" || nvidia_qwen {
+            1.
+        } else {
+            2.
+        },
     )?;
     let top_p = number(data, "topP", 0., 1.)?;
+    if nvidia_qwen && top_p == Some(0.) {
+        return Err("Для этой модели NVIDIA параметр Top-p должен быть больше нуля.".into());
+    }
     let max = data["maxTokens"].as_u64().filter(|n| *n > 0);
     let mut body = json!({"model":model,"stream":true});
     let mut params = json!({});
@@ -238,13 +256,44 @@ pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
                 }
                 body["options"] = params.take();
             } else {
-                if provider != "compatible" || data["includeUsage"] != false {
+                // Hosted NVIDIA models have different schemas. Use the common
+                // streaming fields and read usage when the endpoint reports it.
+                if provider != "nvidia"
+                    && (provider != "compatible" || data["includeUsage"] != false)
+                {
                     body["stream_options"] = json!({"include_usage":true});
                 }
                 if provider == "builtin" {
                     body["timings_per_token"] = true.into();
-                }
-                if !reasoning.is_empty() {
+                    if continuing {
+                        // Prefill the last response verbatim, but stream only new tokens.
+                        body["continue_final_message"] = "content".into();
+                        body["add_generation_prompt"] = false.into();
+                        body["echo"] = false.into();
+                    }
+                    if continuing || matches!(reasoning, "off" | "none" | "false") {
+                        // Disable thinking in the template itself. A budget of zero
+                        // alone can still produce thinking as ordinary content.
+                        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                        body["reasoning_budget_tokens"] = 0.into();
+                    } else {
+                        if !reasoning.is_empty() {
+                            body["reasoning_effort"] = reasoning.into();
+                        }
+                        if data["limitReasoning"] != false {
+                            if let Some(n) = max {
+                                // The local server counts reasoning and final text together.
+                                body["reasoning_budget_tokens"] =
+                                    (n / 2).min(i32::MAX as u64).into();
+                            }
+                        }
+                    }
+                } else if nvidia_qwen {
+                    if matches!(reasoning, "off" | "on") {
+                        body["chat_template_kwargs"] =
+                            json!({"enable_thinking": reasoning == "on"});
+                    }
+                } else if !reasoning.is_empty() {
                     body["reasoning_effort"] = reasoning.into();
                 }
             }
@@ -262,6 +311,64 @@ pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continue_only_the_existing_local_answer() {
+        let prefix = "Первая строка\n\n~~~text\n  раз ";
+        let mut cfg = json!({"model":"example","messages":[{"role":"user","content":"Пример"},
+                              {"role":"assistant","content":prefix}],
+                             "continueFinalMessage":true,"maxTokens":2048,"reasoning":"high"});
+        let req = body("builtin", &cfg).unwrap();
+        assert_eq!(req["messages"], cfg["messages"]);
+        assert_eq!(req["continue_final_message"], "content");
+        assert_eq!(req["add_generation_prompt"], false);
+        assert_eq!(req["echo"], false);
+        assert_eq!(req["max_tokens"], 2048);
+        assert_eq!(req["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(req["reasoning_budget_tokens"], 0);
+        assert!(req.get("reasoning_effort").is_none());
+        assert!(body("compatible", &cfg).is_err());
+        cfg["tools"] = true.into();
+        assert!(body("builtin", &cfg).is_err());
+        cfg["tools"] = false.into();
+        cfg["messages"][1]["content"] = "  ".into();
+        assert!(body("builtin", &cfg).is_err());
+        cfg["messages"].as_array_mut().unwrap().pop();
+        assert!(body("builtin", &cfg).is_err());
+        cfg["continueFinalMessage"] = false.into();
+        let normal = body("builtin", &cfg).unwrap();
+        assert!(normal.get("continue_final_message").is_none());
+        assert!(normal.get("echo").is_none());
+    }
+
+    #[test]
+    fn builtin_reasoning_shares_the_output_limit() {
+        let mut cfg = json!({"model":"example","messages":[{"role":"user","content":"hello"}],
+                             "context":250000,"maxTokens":2048});
+        let auto = body("builtin", &cfg).unwrap();
+        assert_eq!(auto["max_tokens"], 2048);
+        assert_eq!(auto["reasoning_budget_tokens"], 1024);
+        assert!(auto.get("reasoning_effort").is_none());
+        cfg["reasoning"] = "low".into();
+        cfg["maxTokens"] = 33.into();
+        let low = body("builtin", &cfg).unwrap();
+        assert_eq!(low["reasoning_effort"], "low");
+        assert_eq!(low["reasoning_budget_tokens"], 16);
+        cfg["limitReasoning"] = false.into();
+        assert!(body("builtin", &cfg)
+            .unwrap()
+            .get("reasoning_budget_tokens")
+            .is_none());
+        cfg["reasoning"] = "off".into();
+        let direct = body("builtin", &cfg).unwrap();
+        assert_eq!(direct["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(direct["reasoning_budget_tokens"], 0);
+        assert!(direct.get("reasoning_effort").is_none());
+        let external = body("compatible", &cfg).unwrap();
+        assert_eq!(external["reasoning_effort"], "off");
+        assert!(external.get("chat_template_kwargs").is_none());
+        assert!(external.get("reasoning_budget_tokens").is_none());
+    }
 
     #[test]
     fn no_remote_attachments() {
