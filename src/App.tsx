@@ -756,6 +756,7 @@ function App() {
             {a.page === "library" && (
               <Library
                 models={s.local}
+                hardware={a.samples.at(-1)}
                 folders={a.folders}
                 unlinkFolder={a.unlinkFolder}
                 active={s.active}

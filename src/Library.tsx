@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   type EngineStatus,
+  type Hardware,
   type Tuning,
   type LocalModel,
   num,
@@ -41,6 +42,7 @@ type Estimate = {
 };
 type Props = {
   models: LocalModel[];
+  hardware?: Hardware;
   folders: LibraryFolders;
   unlinkFolder: (dir: string) => void;
   engine: EngineStatus;
@@ -92,7 +94,7 @@ export default function Library(p: Props) {
   useEffect(() => {
     setEstimate(undefined);
     setError("");
-    if (!model) return;
+    if (!model || ready) return;
     let valid = true;
     const calc = () =>
       rpc<Estimate>("engine.estimate", { path: model.path, ...opt })
@@ -110,7 +112,7 @@ export default function Library(p: Props) {
       clearInterval(timer);
       clearTimeout(job);
     };
-  }, [model?.path, opt, e.state]);
+  }, [model?.path, opt, e.state, ready]);
   const dl = p.download;
   const config = (
     label: string,
@@ -363,8 +365,28 @@ export default function Library(p: Props) {
                   "Авто",
                 )}
             </div>
-            <h3>Оценка памяти</h3>
-            {estimate && (
+            {ready ? (
+              <>
+                <h3>Сейчас занято в системе</h3>
+                <div className="row spread">
+                  <span>Оперативная память</span>
+                  <span className="mono">
+                    {gib(p.hardware?.ram)}{" "}
+                    <em>/ {gib(p.hardware?.ramTotal)}</em>
+                  </span>
+                </div>
+                <div className="row spread">
+                  <span>Видеопамять</span>
+                  <span className="mono">
+                    {gib(p.hardware?.vram)}{" "}
+                    <em>/ {gib(p.hardware?.vramTotal)}</em>
+                  </span>
+                </div>
+              </>
+            ) : (
+              <h3>Оценка памяти</h3>
+            )}
+            {!ready && estimate && (
               <>
                 <div className="row spread">
                   <span>Оперативная память</span>
@@ -416,7 +438,9 @@ export default function Library(p: Props) {
               )}
               <button
                 disabled={
-                  p.busy || !estimate || !!error || e.state === "loading"
+                  p.busy ||
+                  (!ready && (!estimate || !!error)) ||
+                  e.state === "loading"
                 }
                 className={ready ? "" : "primary"}
                 onClick={() => p.load(model)}

@@ -60,7 +60,11 @@ export function syncModels(
   inUse?: string | null,
 ) {
   const ignored = new Set(hidden.map(pathKey));
-  const manual = old.filter((m) => !m.sourceDir || m.path === inUse);
+  const missing =
+    inUse && !found.some((m) => pathKey(m.path) === pathKey(inUse));
+  const manual = old.filter(
+    (m) => !m.sourceDir || (missing && m.path === inUse),
+  );
   return mergeModels(manual, found).filter(
     (m) => !ignored.has(pathKey(m.path)),
   );
