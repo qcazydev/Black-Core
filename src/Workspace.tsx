@@ -40,6 +40,9 @@ type Props = {
   onAttach: (name: string, content: string) => void;
   onReviewed: (edit: Proposal) => void;
   proposals: Proposal[];
+  review: number;
+  snippet?: string;
+  onConsume: () => void;
   offline: boolean;
   onError: (s: string) => void;
 };
@@ -392,16 +395,31 @@ function Panel({
   onAttach,
   onReviewed,
   proposals: pending,
+  review,
+  snippet,
+  onConsume,
   offline,
   onError,
 }: Props) {
   const [tab, setTab] = useState<"files" | "changes" | "actions">("files");
+  useEffect(() => {
+    if (pending.length) setTab("changes");
+  }, [review, pending.length]);
   const [version, setVersion] = useState(0);
   const [query, setQuery] = useState("");
   const [actions, setActions] = useState<Action[]>([]);
   const [mode, setMode] = useState<Mode>();
   const [change, setChange] = useState<Change>();
   const [path, setPath] = useState("");
+  const [code, setCode] = useState<string>();
+  useEffect(() => {
+    if (snippet === undefined) return;
+    setCode(snippet);
+    setPath("");
+    setError("");
+    setMode("new");
+    onConsume();
+  }, [snippet]);
   const [command, setCommand] = useState(commands[0]);
   const [logs, setLogs] = useState("");
   const [running, setRunning] = useState(false);
@@ -457,7 +475,12 @@ function Panel({
   const showError = (e: unknown) => {
     if (active.current) setError(String(e));
   };
-  async function open(path: string, proposal?: Proposal, newFile = false) {
+  async function open(
+    path: string,
+    proposal?: Proposal,
+    newFile = false,
+    pickedCode?: string,
+  ) {
     const id = ++request.current;
     setError("");
     setMessage("");
@@ -467,7 +490,12 @@ function Panel({
         { root, path },
       );
       if (id !== request.current || !active.current) return;
-      if (info.original === null && !proposal && !newFile)
+      if (
+        info.original === null &&
+        !proposal &&
+        !newFile &&
+        pickedCode === undefined
+      )
         throw Error("Файл больше не существует.");
       if (newFile && info.original !== null)
         throw Error("Такой файл уже существует.");
@@ -475,9 +503,15 @@ function Panel({
         throw Error("Этот файл уже удалён.");
       const updated = proposal?.delete
         ? null
-        : (proposal?.content ?? info.original ?? "");
+        : (pickedCode ?? proposal?.content ?? info.original ?? "");
       setChange({ ...info, updated, source: proposal });
-      setMode(proposal ? "diff" : newFile ? "edit" : "source");
+      setMode(
+        proposal || pickedCode !== undefined
+          ? "diff"
+          : newFile
+            ? "edit"
+            : "source",
+      );
     } catch (e) {
       showError(e);
     }
@@ -570,7 +604,9 @@ function Panel({
     mode === "terminal"
       ? "Терминал проекта"
       : mode === "new"
-        ? "Новый файл"
+        ? code !== undefined
+          ? "Код из ответа"
+          : "Новый файл"
         : (change?.path ?? "Файл");
   return (
     <section className="ws-panel">
@@ -603,6 +639,7 @@ function Panel({
               title="Новый файл"
               aria-label="Новый файл"
               onClick={() => {
+                setCode(undefined);
                 setPath("");
                 setError("");
                 setMode("new");
@@ -670,8 +707,8 @@ function Panel({
                   <GitCompare />
                   <strong>Нет предложенных правок</strong>
                   <p>
-                    Здесь появятся предложения модели с поддержкой инструментов.
-                    Вы решаете, что применить.
+                    Здесь появятся предложения модели из чата или режима
+                    «Агент». Вы решаете, что применить.
                   </p>
                 </div>
               ) : (
@@ -756,7 +793,7 @@ function Panel({
               className="ws-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                void open(path, undefined, true);
+                void open(path, undefined, code === undefined, code);
               }}
             >
               <label>
@@ -768,8 +805,14 @@ function Panel({
                   onChange={(e) => setPath(e.target.value)}
                 />
               </label>
+              {code !== undefined && (
+                <p className="ws-note">
+                  Блок кода заменит весь текст выбранного файла. Перед
+                  сохранением сравните версии.
+                </p>
+              )}
               <button className="ws-primary" disabled={!path.trim()}>
-                Продолжить
+                {code !== undefined ? "Сравнить" : "Продолжить"}
               </button>
             </form>
           )}

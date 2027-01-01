@@ -61,7 +61,8 @@ try {
           leaked: false,
         };
       }
-      if (location.search === "?retry" || continuing) {
+      const access = location.search === "?access";
+      if (access || location.search === "?retry" || continuing) {
         const path = "C:\\models\\Reasoner.gguf";
         const config = {
           provider: "builtin",
@@ -118,6 +119,7 @@ try {
           },
         };
       }
+      window.__access = { reads: 0, web: [], writes: 0, db };
       const folder = {
         dir: "C:\\test",
         settings: db.settings,
@@ -179,8 +181,33 @@ try {
                 window.__retryFixture?.engine ?? { state: "idle", log: [] }
               );
             case "pick":
+              if (data.kind === "project") return "C:\\sample";
               if (data.kind === "models") return folder.dir;
               throw Error("Unexpected picker: " + data.kind);
+            case "ws.context":
+              window.__access.reads++;
+              return {
+                paths: ["app.ts", "private.ts"],
+                files: [
+                  { path: "app.ts", text: "source_119", partial: false },
+                  { path: "private.ts", text: "hidden_222", partial: true },
+                ],
+                truncated: true,
+              };
+            case "ws.tree":
+              return { items: [], truncated: false };
+            case "ws.read":
+              return { path: data.path, original: null };
+            case "ws.apply":
+              window.__access.writes++;
+              throw Error("Unexpected write");
+            case "engine.webFile":
+              window.__access.web.push(data.url);
+              if (db.offline) throw Error("offline");
+              return {
+                name: "example.org/sample.md",
+                content: "public_777 and tail_888",
+              };
             case "engine.scan":
               if (data.path) {
                 folder.imports++;
@@ -319,6 +346,36 @@ try {
                     : [],
               };
             case "ai.chat":
+              if (
+                access ||
+                (nv && data.messages.at(-1).content.includes("source_119"))
+              ) {
+                if (access)
+                  window.__retryFixture.calls.push(structuredClone(data));
+                else nv.chats.push(structuredClone(data));
+                if (data.messages.at(-1).content.includes("ordinary snippet"))
+                  return {
+                    text: "```js\nconsole.log(42)\n```",
+                    stats: { outputTokens: 10 },
+                    edits: [],
+                  };
+                const block = (path) =>
+                  [
+                    "```blackcore-edit",
+                    JSON.stringify({ path, content: "new text" }),
+                    "```",
+                  ].join("\n");
+                return {
+                  text: [
+                    block("result.txt"),
+                    block("../escape"),
+                    block("private.ts"),
+                  ].join("\n"),
+                  stats: { outputTokens: 20 },
+                  edits: [],
+                  truncated: data.messages.at(-1).content.includes("cut-short"),
+                };
+              }
               if (free) {
                 free.chats.push(structuredClone(data));
                 if (db.offline || !free.keys[data.provider])
@@ -658,6 +715,96 @@ try {
     "PASS. Continuations preserve one reply across errors and limits.",
   );
 
+  await page.goto("http://localhost:5173/?access");
+  const fixture = () => page.evaluate(() => window.__retryFixture);
+  const accessState = () => page.evaluate(() => window.__access);
+  await input.fill("Создай result.txt по app.ts");
+  await button("Выбрать папку").click();
+  const toggle = page.getByRole("switch", {
+    name: "Автоподбор файлов проекта",
+  });
+  await toggle.waitFor();
+  assert.equal(await input.inputValue(), "Создай result.txt по app.ts");
+  assert.equal(await page.locator("article").count(), 2);
+  await input.press("Enter");
+  await page.locator(".proposal").waitFor();
+  await page.locator(".ws-proposal").waitFor();
+  const firstAccess = await fixture();
+  assert.equal(firstAccess.calls.length, 1);
+  assert.match(firstAccess.calls[0].messages.at(-1).content, /source_119/);
+  assert.equal(firstAccess.calls[0].tools, false);
+  assert.ok(!JSON.stringify(firstAccess.db).includes("source_119"));
+  assert.equal(firstAccess.db.chat.saved.messages.at(-1).edits.length, 1);
+  assert.equal(
+    firstAccess.db.chat.saved.messages.at(-1).edits[0].path,
+    "result.txt",
+  );
+  await page.locator(".project-sources summary").click();
+  await shot("access-local");
+  await toggle.click();
+  await page.getByTitle("План", { exact: true }).click();
+  await input.fill("Создай план");
+  await input.press("Enter");
+  await page.waitForFunction(() => window.__retryFixture.calls.length === 2);
+  assert.doesNotMatch(
+    JSON.stringify((await fixture()).calls[1]),
+    /source_119|hidden_222/,
+  );
+  assert.equal((await fixture()).db.chat.saved.messages.at(-1).edits.length, 0);
+  assert.equal((await accessState()).reads, 1);
+  await page.getByTitle("Агент", { exact: true }).click();
+  await input.fill("cut-short");
+  await input.press("Enter");
+  await page.waitForFunction(() => window.__retryFixture.calls.length === 3);
+  assert.equal((await fixture()).db.chat.saved.messages.at(-1).edits.length, 0);
+  assert.equal((await accessState()).writes, 0);
+  await input.fill("https://example.org/sample.md");
+  assert.deepEqual((await accessState()).web, []);
+  await button("Прочитать ссылку").click();
+  await button("Разрешить сеть").waitFor();
+  assert.deepEqual((await accessState()).web, []);
+  await button("Разрешить сеть").click();
+  await page
+    .locator(".access-dialog")
+    .getByRole("button", { name: "Загрузить" })
+    .waitFor();
+  assert.deepEqual((await accessState()).web, []);
+  await page
+    .locator(".access-dialog")
+    .getByRole("button", { name: "Загрузить" })
+    .click();
+  const preview = page.getByLabel("Текст по ссылке");
+  await preview.waitFor();
+  await shot("access-link");
+  await preview.focus();
+  await preview.press("Home");
+  for (let i = 0; i < 10; i++) await preview.press("Shift+ArrowRight");
+  await button("Добавить фрагмент").click();
+  await input.press("Enter");
+  await page.waitForFunction(() => window.__retryFixture.calls.length === 4);
+  const webMessage = (await fixture()).calls[3].messages.at(-1).content;
+  assert.match(webMessage, /public_777/);
+  assert.doesNotMatch(webMessage, /tail_888/);
+  assert.deepEqual((await accessState()).web, [
+    "https://example.org/sample.md",
+  ]);
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS. Attach a folder, ephemeral snapshot, tool-free proposals, no writes, plan, truncation, link preview and excerpt.",
+  );
+  await input.fill("ordinary snippet");
+  await input.press("Enter");
+  await button("В файл").click();
+  await page.getByPlaceholder("src/index.ts").fill("src/log.js");
+  await button("Сравнить").click();
+  await page
+    .locator("dialog")
+    .getByText("src/log.js", { exact: true })
+    .waitFor();
+  await button("Применить").waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal((await accessState()).writes, 0);
+  console.log("PASS. Plain code to project diff without automatic write.");
   await page.goto("http://localhost:5173/?nvidia");
   await page.locator(".nav button").nth(1).click();
   await button("NVIDIA API").click();
@@ -732,6 +879,33 @@ try {
     "PASS. NVIDIA API key isolation, offline mode, catalog, model and chat confirmation.",
   );
 
+  await button("Выбрать папку").click();
+  await input.fill("Создай файл");
+  assert.equal((await accessState()).reads, 0);
+  await button("Подобрать файлы").click();
+  const selectedFile = page.getByRole("checkbox", { name: "app.ts" });
+  await selectedFile.check();
+  await shot("access-picker");
+  await button("Добавить в чат").click();
+  assert.equal(await sentChats(), 1);
+  await page.getByTitle("Агент", { exact: true }).click();
+  allowDialog = false;
+  await input.press("Enter");
+  assert.equal(await sentChats(), 1);
+  allowDialog = true;
+  await input.press("Enter");
+  await page.locator(".proposal").waitFor();
+  const sentCloud = await page.evaluate(() =>
+    window.__nvidiaFixture.chats.at(-1),
+  );
+  assert.match(JSON.stringify(sentCloud), /source_119/);
+  assert.doesNotMatch(JSON.stringify(sentCloud), /hidden_222|C:.*sample/);
+  assert.equal((await accessState()).reads, 1);
+  assert.equal((await accessState()).writes, 0);
+  assert.equal(sentCloud.tools, false);
+  console.log(
+    "PASS. Cloud selected files only, separate confirmation and edits without tools.",
+  );
   await page.goto("http://localhost:5173/?free");
   const free = page.locator(".free-models");
   const openFree = () =>

@@ -253,13 +253,28 @@ pub(super) fn replace(
     result
 }
 
-type FileEntry = (String, bool, u64);
+pub(super) type FileEntry = (String, bool, u64);
 
 fn list(root: &Path, rel: &str) -> Res<(Vec<FileEntry>, bool)> {
+    let mut remaining = usize::MAX;
+    list_limited(root, rel, &mut remaining)
+}
+
+// Automatic context also bounds the raw directory scan, including filtered entries.
+pub(super) fn list_limited(
+    root: &Path,
+    rel: &str,
+    remaining: &mut usize,
+) -> Res<(Vec<FileEntry>, bool)> {
     let dir = directory(root, rel, false)?.ok_or("Папка не существует.")?;
     let mut entries = Vec::new();
     let mut truncated = false;
     for item in fs::read_dir(&dir.path).map_err(failure)? {
+        if *remaining == 0 {
+            truncated = true;
+            break;
+        }
+        *remaining -= 1;
         let item = item.map_err(failure)?;
         let Some(name) = item.file_name().to_str().map(str::to_owned) else {
             continue;

@@ -33,6 +33,11 @@ import {
   type Mode,
   type SendAction,
 } from "./Chat";
+import {
+  reviewedReply,
+  requestsChange,
+  withProjectContext,
+} from "./projectContext";
 import { defaults, type DownloadState } from "./Library";
 import {
   linked,
@@ -289,7 +294,8 @@ export function useStudio() {
       setMode("chat");
     }
   };
-  const pickProject = async () => {
+  const pickProject = async (attach = false) => {
+    const id = settings.current.current;
     try {
       const root = await rpc<string>("pick", { kind: "project" });
       if (!root) return;
@@ -301,6 +307,24 @@ export function useStudio() {
         instructions: "",
       };
       if (!found) projectChange(p);
+      const existing = id && chatMap.current[id];
+      if (
+        attach &&
+        existing &&
+        !existing.project &&
+        !working.current &&
+        settings.current.current === id
+      ) {
+        update({
+          ...existing,
+          project: p.id,
+          messages: existing.messages.map((m) =>
+            m.edits?.length ? { ...m, edits: [] } : m,
+          ),
+        });
+        patch({ panel: true });
+        return p.id;
+      }
       const chat = sortAt(Object.values(chatMap.current)).find(
         (c) => c.project === p.id,
       );
@@ -719,7 +743,7 @@ export function useStudio() {
     info(cfg)?.tools ?? cfg.supportsTools ?? false;
   const ready =
     !!cfg.model && (cfg.provider !== "builtin" || engine.state === "ready");
-  const canEdit = !!project && ready && supported(cfg);
+  const canEdit = !!project && ready;
   const effectiveMode = mode === "agent" && !canEdit ? "chat" : mode;
   const prepare = (config: Config, model = info(config)) => ({
     ...config,
@@ -771,10 +795,21 @@ export function useStudio() {
     const at = Date.now();
     const id = uid();
     const base = previous ? { ...chat, at } : submitDraft(chat, at);
+    const selected =
+      project && project.id === base.project ? project : undefined;
+    const allowEdits =
+      !!selected &&
+      !previous &&
+      (effectiveMode === "agent" ||
+        (effectiveMode === "chat" && requestsChange(chat.draft || "")));
+    const nativeTools =
+      allowEdits && effectiveMode === "agent" && supported(cfg);
     const messages = messagesFor(
       base,
       previous ? "chat" : effectiveMode,
-      project,
+      selected,
+      nativeTools,
+      allowEdits,
     );
     if (
       messages.some((m) => "images" in m && m.images?.length) &&
@@ -843,6 +878,16 @@ export function useStudio() {
     });
     let off: (() => void) | undefined;
     try {
+      const context = await withProjectContext(
+        cfg,
+        previous ? undefined : selected,
+        base,
+        messages,
+        nativeTools,
+      );
+      if (context.receipt)
+        answer = { ...answer, projectContext: context.receipt };
+      if (interrupted.current) throw Error("Генерация остановлена");
       off = await listen<any>("delta", ({ payload: d }) => {
         if (d.id !== id || !answer.pending) return;
         answer = {
@@ -866,18 +911,34 @@ export function useStudio() {
         ...(previous ? { continueFinalMessage: true } : {}),
         id,
         session: chat.id,
-        messages,
-        tools: !previous && effectiveMode === "agent" && canEdit,
+        messages: context.messages,
+        tools: nativeTools,
       });
+      const partial = [
+        ...(context.receipt?.files || [])
+          .filter((f) => f.partial)
+          .map((f) => f.path),
+        ...(base.messages.at(-1)?.files || [])
+          .filter((f) => f.partial && f.origin === "project")
+          .map((f) => f.name),
+      ];
+      const reply =
+        allowEdits && !r.cancelled && !r.truncated && !interrupted.current
+          ? reviewedReply(
+              r.text,
+              nativeTools ? r.edits || [] : undefined,
+              partial,
+            )
+          : { text: r.text, edits: [] };
       answer = {
         ...answer,
         pending: false,
-        content: (previous?.content ?? "") + r.text,
+        content: (previous?.content ?? "") + reply.text,
         reasoning: previous ? previous.reasoning : r.reasoning,
         stats: r.stats,
         cancelled: r.cancelled,
         truncated: r.truncated || (!!previous && r.cancelled),
-        edits: previous || r.cancelled ? [] : r.edits,
+        edits: reply.edits,
       };
       if (previous && !r.text && !r.cancelled) {
         warn(

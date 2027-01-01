@@ -88,6 +88,126 @@ fn paths_must_stay_inside_authorized_root() {
 }
 
 #[test]
+fn context_finds_sources_and_refreshes_them() {
+    let p = TestProject::new();
+    fs::create_dir(p.root.join("src")).unwrap();
+    fs::write(p.root.join("main.py"), "start()").unwrap();
+    fs::write(p.root.join("README.md"), "# Test").unwrap();
+    fs::write(p.root.join("aa.py"), "print(0)").unwrap();
+    let module = p.root.join("src/payments.py");
+    fs::write(&module, "def issue_refund(): return 42").unwrap();
+    let context = |query: &str| {
+        p.rpc("ws.context", json!({"query":query,"budget":4096}))
+            .unwrap()
+    };
+    let data = context("Проверь ошибки проекта");
+    assert_eq!(data["files"][0]["path"], "main.py");
+    assert_eq!(data["files"][1]["path"], "README.md");
+    assert_eq!(data["truncated"], false);
+    let paths = data["paths"].as_array().unwrap();
+    assert!(paths.contains(&json!("src/")) && paths.contains(&json!("src/payments.py")));
+    assert!(!data.to_string().contains("project-test-"));
+    let by_symbol = context("Где вызывается issue_refund?");
+    assert_eq!(by_symbol["files"][0]["path"], "src/payments.py");
+    fs::write(module, "return 43").unwrap();
+    let by_path = context("Покажи SRC\\PAYMENTS.PY");
+    assert_eq!(by_path["files"][0]["text"], "return 43");
+    let reduced = p
+        .rpc(
+            "ws.context",
+            json!({"query":"payments.py", "exclude":["SRC\\Payments.py","main.py"],"budget":4096}),
+        )
+        .unwrap();
+    assert_eq!(reduced["files"].as_array().unwrap().len(), 2);
+    assert!(!reduced.to_string().contains("return 43"));
+}
+
+#[test]
+fn context_skips_private_and_unreadable_files() {
+    let p = TestProject::new();
+    for (path, text) in [
+        (".env.local", "data"),
+        ("config.json", "data"),
+        ("backup.pem", "data"),
+        ("credentials.py", "data"),
+        ("bot.py", "BOT_TOKEN='data'"),
+        ("api.ts", "const API_KEY = 'data'"),
+        ("broken.py", "code\0data"),
+        ("notes.md", "-----BEGIN OPENSSH PRIVATE KEY-----\ndata"),
+        ("video.mp4", "data"),
+    ] {
+        fs::write(p.root.join(path), text).unwrap();
+    }
+    for name in [".git", "build", "node_modules", ".venv", "target"] {
+        let dir = p.root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("lib.rs"), "data").unwrap();
+    }
+    let secret = p.fixture.join("outside.txt");
+    fs::write(&secret, "data").unwrap();
+    fs::hard_link(&secret, p.root.join("linked.txt")).unwrap();
+    fs::write(p.root.join("main.py"), "hello").unwrap();
+    let data = p
+        .rpc(
+            "ws.context",
+            json!({"query":"../outside.txt linked.txt api.ts", "budget":65536}),
+        )
+        .unwrap();
+    assert_eq!(data["paths"], json!(["main.py"]));
+    assert_eq!(
+        data["files"],
+        json!([{"path":"main.py","text":"hello","partial":false}])
+    );
+    assert_eq!(data["truncated"], true);
+}
+
+#[test]
+fn context_respects_json_byte_and_file_limits() {
+    let p = TestProject::new();
+    let prefix = "Первая строка — \"⚙️\"\r\n".repeat(3500);
+    fs::write(
+        p.root.join("module.py"),
+        format!("{prefix}def special_target():\n    return 'ok'"),
+    )
+    .unwrap();
+    for index in 0..15 {
+        fs::write(
+            p.root.join(format!("extra{index}.ts")),
+            "export const A = 123;",
+        )
+        .unwrap();
+    }
+    for budget in [100, 256, 511, 1024, 2048, 4096, 48_000, 99_999] {
+        let data = p
+            .rpc(
+                "ws.context",
+                json!({"query":"special_target","budget":budget}),
+            )
+            .unwrap();
+        assert!(data.to_string().len() <= budget.min(48_000));
+        assert_eq!(data["truncated"], true);
+        assert!(data["files"].as_array().unwrap().len() <= 6);
+        if budget < 256 {
+            assert_eq!(data["files"], json!([]));
+        } else {
+            assert_eq!(data["files"][0]["path"], "module.py");
+            assert_eq!(data["files"][0]["partial"], true);
+            assert!(data["files"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("special_target"));
+        }
+    }
+    let data = p
+        .rpc(
+            "ws.context",
+            json!({"query":"module.py","exclude":["module.py"],"budget":4096}),
+        )
+        .unwrap();
+    assert_eq!(data["files"].as_array().unwrap().len(), 6);
+}
+
+#[test]
 fn edit_compare_restart_undo_and_concurrent_save() {
     let p = TestProject::new();
     let path = "src/demo.js";

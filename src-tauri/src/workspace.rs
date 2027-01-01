@@ -1,5 +1,6 @@
 //! Project I/O. Only a native folder picker can grant a root. Neither model
 //! output nor the file viewer is allowed to execute project code.
+mod context;
 mod files;
 mod terminal;
 pub use terminal::stop_all;
@@ -243,6 +244,7 @@ fn dispatch(
     output: impl Fn(&str),
 ) -> Res<Value> {
     match op {
+        "ws.context" => context::select(root, data),
         "ws.tree" => files::tree(root, data["path"].as_str().unwrap_or("")),
         "ws.search" => files::search(root, field(data, "query")?),
         "ws.read" => {

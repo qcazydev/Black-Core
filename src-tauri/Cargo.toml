@@ -1,6 +1,6 @@
 [package]
 name = "black-core"
-version = "1.0.6"
+version = "1.0.7"
 description = "Black Core"
 edition = "2021"
 default-run = "black-core"

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
@@ -385,7 +385,7 @@ function Sidebar({
         <Settings2 />
         Настройки
         <span className="fill" />
-        <span className="mono">1.0.6</span>
+        <span className="mono">1.0.7</span>
       </button>
     </aside>
   );
@@ -495,7 +495,7 @@ function Preferences({ a }: { a: Studio }) {
         <ChevronRight />
       </button>
       <h3>О приложении</h3>
-      <p>Black Core 1.0.6 · Windows x64 · llama.cpp</p>
+      <p>Black Core 1.0.7 · Windows x64 · llama.cpp</p>
       <p>
         История, вложения и настройки хранятся на компьютере в SQLite. Ключи API
         сохраняются отдельно в диспетчере учётных данных Windows. Измерения
@@ -527,6 +527,12 @@ function App() {
   const [left, setLeft] = useState(true),
     [modelsOpen, showModels] = useState(false),
     [tab, setTab] = useState<"project" | "stats">("project");
+  const [snippet, setSnippet] = useState<{
+    chat: string;
+    project: string;
+    text: string;
+  }>();
+  const [review, setReview] = useState(0);
   const [rename, setRename] = useState<Conversation>(),
     [project, setProject] = useState<Project>();
   const { s, cfg, engine, current: c } = a;
@@ -540,8 +546,8 @@ function App() {
     if (leftVisible) setLeft(false);
     else showSidebar();
   }
-  async function pickProject() {
-    const id = await a.pickProject();
+  async function pickProject(attach = false) {
+    const id = await a.pickProject(attach);
     if (!id) return;
     setFilter(id);
     setQuery("");
@@ -578,6 +584,15 @@ function App() {
           ? "Нужен ключ API"
           : a.connections[cfg.provider] || "Не проверено";
   const online = state === "Подключено";
+  const codeToFile = useCallback(
+    (text: string) => {
+      if (!c?.project) return;
+      setSnippet({ chat: c.id, project: c.project, text });
+      setTab("project");
+      a.patch({ panel: true });
+    },
+    [c?.id, c?.project],
+  );
   const modal = !!rename || !!project || modelsOpen;
   const dismiss = () => {
     showModels(false);
@@ -585,10 +600,12 @@ function App() {
     setProject(undefined);
   };
   const open = (
-    dest: "library" | "connections" | "workspace" | "project" | "models",
+    dest:
+      "library" | "connections" | "workspace" | "project" | "models" | "review",
   ) => {
-    if (dest === "project") void pickProject();
-    else if (dest === "workspace") {
+    if (dest === "project") void pickProject(true);
+    else if (dest === "workspace" || dest === "review") {
+      if (dest === "review") setReview((v) => v + 1);
       a.patch({ panel: true });
       setTab("project");
       a.setPage("chat");
@@ -776,7 +793,7 @@ function App() {
               setQ={setQuery}
               search={search}
               newChat={newChat}
-              pickProject={pickProject}
+              pickProject={() => void pickProject()}
             />
           )}
           <main className={a.page === "chat" ? "mainchat" : "pages"}>
@@ -786,6 +803,10 @@ function App() {
                 chat={c}
                 config={cfg}
                 project={a.project}
+                onProjectChange={a.projectChange}
+                onFile={codeToFile}
+                offline={a.offline}
+                enableNetwork={() => a.network(false)}
                 available={a.ready}
                 busy={a.busy}
                 mode={a.mode}
@@ -916,8 +937,15 @@ function App() {
                   root={a.project?.root || ""}
                   offline={a.offline}
                   proposals={edits}
+                  review={review}
+                  snippet={
+                    snippet?.chat === c.id && snippet?.project === c.project
+                      ? snippet?.text
+                      : undefined
+                  }
+                  onConsume={() => setSnippet(undefined)}
                   onReviewed={(edit) => a.reviewed(c.id, edit)}
-                  onPick={pickProject}
+                  onPick={() => void pickProject(true)}
                   onAttach={(name, content) =>
                     a.draft(c.id, {
                       files: [...(c.files || []), { name, content }],

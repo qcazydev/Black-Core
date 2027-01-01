@@ -731,6 +731,177 @@ main {
   align-items: center;
   gap: 6px;
 }
+.project-context {
+  font-size: 12px;
+  color: #999;
+  gap: 11px;
+  margin-bottom: 7px;
+}
+.project-context button {
+  padding: 4px 2px;
+  color: #ccc;
+  background: none;
+  border: none;
+  flex: none;
+}
+.project-context i {
+  display: block;
+  width: 25px;
+  height: 14px;
+  border-radius: 12px;
+  padding: 2px;
+  background: #505050;
+}
+.project-context i::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  display: block;
+  border-radius: 50%;
+  background: #eee;
+}
+.project-context [aria-checked="true"] i {
+  background: #91c6aa;
+}
+.project-context [aria-checked="true"] i::after {
+  background: #101914;
+  transform: translateX(11px);
+}
+.project-sources,
+.source-warning {
+  margin: 12px 0 0;
+  color: #aaa;
+  font-size: 12px;
+}
+.source-warning {
+  color: #d8b27f;
+}
+.project-sources summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.project-sources summary:hover {
+  color: #eee;
+}
+.project-sources > div {
+  padding: 6px 12px;
+  margin-top: 6px;
+  border-left: 2px solid #444;
+}
+.project-sources code {
+  user-select: text;
+  color: #d0d0d0;
+  font: 12px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+.project-sources .row span {
+  flex-shrink: 0;
+}
+.project-sources p {
+  margin: 3px 0 6px;
+}
+@container (max-width: 470px) {
+  .project-context > span {
+    display: none;
+  }
+}
+
+.project-context {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.project-context .link-file {
+  margin-left: auto;
+}
+.project-context button:hover:not(:disabled) {
+  color: white;
+}
+.project-context button svg {
+  width: 14px;
+  height: 14px;
+}
+.access-dialog {
+  color: #e7e7e7;
+  background: #141414;
+  width: min(580px, 94vw);
+  max-height: 85vh;
+  border: 1px solid #393939;
+  border-radius: 10px;
+  padding: 18px 20px;
+  box-shadow: 0 12px 60px #000b;
+  margin: auto;
+  font: inherit;
+}
+.access-dialog::backdrop {
+  background: #000a;
+}
+.access-dialog p,
+.access-footer small {
+  color: #aaa;
+  line-height: 1.55;
+  font-size: 12px;
+  margin: 10px 0;
+}
+.access-dialog p.source-warning {
+  color: #e6bb84;
+}
+.access-dialog button {
+  flex-shrink: 0;
+}
+.access-dialog textarea,
+.access-dialog pre {
+  font: 12px/1.6 var(--mono);
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 30vh;
+  overflow: auto;
+  background: #0b0b0b;
+  padding: 10px;
+  border: 1px solid #333;
+  border-radius: 5px;
+  color: #ddd;
+}
+.access-dialog textarea {
+  height: 28vh;
+  resize: vertical;
+}
+.access-dialog form input {
+  min-width: 0;
+  flex: 1;
+}
+.access-footer {
+  border-top: 1px solid #303030;
+  margin-top: 16px;
+  padding-top: 6px;
+  gap: 20px;
+}
+.access-list {
+  max-height: 44vh;
+  overflow: auto;
+}
+.access-list > div {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border-top: 1px solid #282828;
+  padding: 9px 2px;
+}
+.access-list details {
+  min-width: 0;
+  flex: 1;
+}
+.access-list summary {
+  cursor: pointer;
+  font: 12px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+.access-list input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  accent-color: #98d2b3;
+}
 .cloudline,
 .warnbox {
   color: #d8b27f;
@@ -904,6 +1075,17 @@ main {
   padding: 4px 10px 4px 14px;
   background: #161616;
   color: #aaa;
+}
+.snippet .snippet-file {
+  border: none;
+  background: none;
+  color: #b8b8b8;
+  font-size: 12px;
+  padding: 4px 7px;
+}
+.snippet .snippet-file:hover {
+  background: #292929;
+  color: white;
 }
 .snippet pre {
   margin: 0;

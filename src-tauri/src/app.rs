@@ -132,6 +132,7 @@ fn save_file(data: Value) -> Result<Value, String> {
 fn stop_tasks() {
     providers::cancel_all();
     engine::cancel_download();
+    engine::cancel_web();
     workspace::stop_all();
 }
 

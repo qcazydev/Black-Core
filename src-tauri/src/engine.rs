@@ -1,6 +1,7 @@
 //! Private, loopback-only llama.cpp instance. Files contain data and are never
 //! used as command lines. The caller only receives model IDs, never the token.
 mod tuning;
+mod web;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,7 @@ use std::{
 use tauri::{Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+pub use web::cancel as cancel_web;
 use windows_sys::Win32::{
     Storage::FileSystem::{GetDriveTypeW, FILE_SHARE_DELETE, FILE_SHARE_READ},
     System::{
@@ -1103,7 +1105,7 @@ fn verify_range(header: &str, offset: u64, total: Option<u64>) -> bool {
         && size <= MAX_FILE
         && total.is_none_or(|n| n == size)
 }
-async fn fetch_model(
+async fn fetch_public(
     mut url: Url,
     offset: u64,
     total: Option<u64>,
@@ -1121,7 +1123,7 @@ async fn fetch_model(
         )
         .await
         .map_err(|_| "Превышено время поиска сервера")?
-        .map_err(|_| "Не удалось найти сервер модели")?
+        .map_err(|_| "Не удалось найти сервер")?
         .collect::<Vec<_>>();
         if addresses.is_empty() || addresses.iter().any(|a| !public_address(a.ip())) {
             return Err("Скачивание с локальных адресов запрещено".into());
@@ -1143,9 +1145,10 @@ async fn fetch_model(
                 get = get.header("if-range", tag);
             }
         }
-        let response = get.send().await.map_err(|_| {
-            "Не удалось получить модель. Проверьте ссылку и подключение к интернету."
-        })?;
+        let response = get
+            .send()
+            .await
+            .map_err(|_| "Не удалось получить файл. Проверьте ссылку и подключение к интернету.")?;
         if response.status().is_redirection() {
             url = response
                 .headers()
@@ -1167,11 +1170,11 @@ async fn fetch_model(
                 return Err("Сервер не поддерживает докачку или модель изменилась".into());
             }
         } else if response.status() != reqwest::StatusCode::OK {
-            return Err(format!("Сервер модели вернул HTTP {}", response.status()));
+            return Err(format!("Сервер вернул HTTP {}", response.status()));
         }
         return Ok(response);
     }
-    Err("Слишком много перенаправлений при загрузке модели".into())
+    Err("Слишком много перенаправлений при загрузке файла".into())
 }
 struct TempFile(PathBuf);
 impl Drop for TempFile {
@@ -1222,7 +1225,7 @@ async fn download(app: &tauri::AppHandle, folder: PathBuf, input: Value) -> Json
     if dest.exists() {
         return Err("Такая модель уже есть в библиотеке".into());
     }
-    let mut response = fetch_model(url.clone(), 0, None, None).await?;
+    let mut response = fetch_public(url.clone(), 0, None, None).await?;
     let total = response.content_length();
     let etag = response
         .headers()
@@ -1259,7 +1262,7 @@ async fn download(app: &tauri::AppHandle, folder: PathBuf, input: Value) -> Json
             _ if retries < 4 && (count == 0 || !sha.is_empty() || etag.is_some()) => {
                 retries += 1;
                 tokio::time::sleep(Duration::from_secs(retries * 2)).await;
-                response = fetch_model(url.clone(), count, total, etag.as_deref()).await?;
+                response = fetch_public(url.clone(), count, total, etag.as_deref()).await?;
                 continue;
             }
             _ => return Err("Соединение прервано во время скачивания модели".into()),
@@ -1388,6 +1391,11 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
             })
             .await
             .map_err(|_| "Не удалось оценить объём памяти")?
+        }
+        "engine.webFile" => web::read(&data, offline).await,
+        "engine.cancelWeb" => {
+            cancel_web();
+            Ok(Value::Null)
         }
         "engine.download" => {
             if offline {
