@@ -34,6 +34,10 @@ pub fn authorize(root: &str) -> Res<()> {
     Ok(())
 }
 
+pub fn revoke(root: &str) {
+    ROOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+}
+
 fn authorized(root: &str) -> Res<PathBuf> {
     let pinned = ROOTS
         .lock()

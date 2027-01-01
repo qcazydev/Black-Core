@@ -342,6 +342,9 @@ pub(super) async fn generate(
         .json(&requests::body(provider, data)?);
     state.stats = Stats::default();
     let mut res = server.send(req).await?;
+    if provider == "groq" {
+        state.stats.groq_limits(res.headers());
+    }
     let mut framer = Framer::default();
     while let Some(chunk) = res.chunk().await.map_err(network_error)? {
         framer.push(&chunk, ndjson, |event| {

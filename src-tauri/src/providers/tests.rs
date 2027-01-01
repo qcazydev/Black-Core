@@ -133,6 +133,263 @@ async fn nvidia_live_catalog() {
 }
 
 #[tokio::test]
+#[ignore = "Reads the public OpenRouter catalog without a key or a generation request"]
+async fn openrouter_live_catalog() {
+    let catalog = Server::new(&json!({"provider":"openrouter"}), false, "ai.models").unwrap();
+    assert!(catalog.remote && catalog.key.is_empty());
+    let result = discovery::load(&catalog, "ai.models").await.unwrap();
+    let list = result["models"].as_array().unwrap();
+    assert!(!list.is_empty());
+    assert!(list.iter().all(|m| free::openrouter_id(field(m, "id"))
+        && m["inputPrice"] == 0.0
+        && m["outputPrice"] == 0.0));
+    eprintln!(
+        "OpenRouter: {} free models, router present: {}",
+        list.len(),
+        list.iter().any(|m| m["id"] == "openrouter/free")
+    );
+}
+
+#[test]
+fn free_provider_connection_policy() {
+    for (provider, base) in [
+        ("groq", "https://api.groq.com/openai/v1"),
+        ("openrouter", "https://openrouter.ai/api/v1"),
+    ] {
+        let data = json!({"provider":provider,"baseUrl":"https://example.invalid"});
+        assert_eq!(
+            endpoint(provider, "https://example.invalid").unwrap(),
+            (base.to_owned(), true)
+        );
+        for op in ["ai.chat", "ai.models", "ai.usage"] {
+            assert!(Server::new(&data, true, op)
+                .err()
+                .unwrap()
+                .contains("Офлайн"));
+            assert_eq!(
+                check_key(provider, op, "").is_ok(),
+                provider == "openrouter" && op == "ai.models"
+            );
+        }
+        assert!(Server::new(&data, false, "ai.chat")
+            .err()
+            .unwrap()
+            .contains("Подтвердите"));
+    }
+    for confirmation in [Value::Null, json!(false), json!("true")] {
+        let input =
+            json!({"provider":"groq","cloudConfirmed":true,"groqFreeConfirmed":confirmation});
+        assert!(Server::new(&input, false, "ai.chat")
+            .err()
+            .unwrap()
+            .contains("Free"));
+    }
+    let public = Server::new(&json!({"provider":"openrouter"}), false, "ai.models").unwrap();
+    assert!(public
+        .request(Method::GET, "/models")
+        .build()
+        .unwrap()
+        .headers()
+        .get("authorization")
+        .is_none());
+}
+
+#[test]
+fn free_catalog_and_chat_reject_paid_or_malformed_models() {
+    let mut model = json!({"id":"vendor/model-v1.2:free","pricing":{"prompt":"0","completion":0},
+        "architecture":{"input_modalities":["text"],"output_modalities":["text"]}});
+    for (key, price) in [
+        ("prompt", Value::Null),
+        ("completion", json!("0.01")),
+        ("request", json!(1)),
+        ("internal_reasoning", json!("-1")),
+        ("image", json!("1e-500")),
+        ("overrides", json!([{"prompt":"0.02"}])),
+    ] {
+        let mut priced = model.clone();
+        priced["pricing"][key] = price;
+        assert!(free::openrouter_item(&priced).is_none());
+    }
+    let mut data = json!({"messages":[{"role":"user","content":"test"}],"groqFreeConfirmed":true});
+    for id in [
+        "vendor/paid",
+        "vendor/model:online:free",
+        "vendor/model:free:online",
+        "vendor/model:free ",
+        "/model:free",
+        "vendor/:free",
+        "vendor/a/b:free",
+        "../model:free",
+        "vendor/a,other:free",
+        "vendor/a\n:free",
+        "openrouter/auto",
+        "openai/gpt-oss-safeguard-20b",
+    ] {
+        model["id"] = id.into();
+        data["model"] = id.into();
+        assert!(free::openrouter_item(&model).is_none());
+        assert!(requests::body("openrouter", &data).is_err());
+        assert!(requests::body("groq", &data).is_err());
+    }
+}
+
+#[tokio::test]
+async fn free_quota_error_includes_retry_delay() {
+    let (url, wire) = fixture(
+        "429 Too Many Requests\r\nRetry-After: 34",
+        json!({"error":{"message":"quota"}}).to_string(),
+    )
+    .await;
+    let error = server(url, "openrouter", "test-token".into())
+        .get("/key")
+        .await
+        .unwrap_err();
+    assert!(error.contains("429") && error.contains("через 34 с."));
+    assert!(wire.await.unwrap().starts_with("GET /key "));
+}
+
+#[tokio::test]
+async fn openrouter_catalog_and_private_quota() {
+    let item = json!({"id":"vendor/model-v1.2:free","name":"Model","context_length":4096,
+        "pricing":{"prompt":"0","completion":0,"request":"0.000"},
+        "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+        "supported_parameters":["tools","temperature"]});
+    let mut audio = item.clone();
+    audio["id"] = "vendor/audio:free".into();
+    audio["architecture"]["output_modalities"] = json!(["audio"]);
+    let (url, wire) = fixture("200 OK", json!({"data":[audio,item,item]}).to_string()).await;
+    let result = discovery::load(&server(url, "openrouter", String::new()), "ai.models")
+        .await
+        .unwrap();
+    assert!(wire.await.unwrap().starts_with("GET /models "));
+    assert_eq!(result["models"].as_array().unwrap().len(), 1);
+    let m = &result["models"][0];
+    assert_eq!(m["context"], 4096);
+    assert_eq!(m["name"], "Model");
+    assert_eq!(m["vision"], true);
+    assert_eq!(m["tools"], true);
+    assert_eq!(m["inputPrice"], 0.0);
+    for (quota, expected) in [
+        (
+            json!({"limit":50,"remaining":0,"used":50}),
+            json!({"limit":50,"remaining":0}),
+        ),
+        (
+            json!({"remaining":"invalid"}),
+            json!({"limit":null,"remaining":null}),
+        ),
+    ] {
+        let (url, wire) = fixture(
+            "200 OK",
+            json!({"data":{"label":"secret","limit":99,
+            "free_model_daily_requests":quota}})
+            .to_string(),
+        )
+        .await;
+        let usage = discovery::load(&server(url, "openrouter", "test-token".into()), "ai.usage")
+            .await
+            .unwrap();
+        let request = wire.await.unwrap();
+        assert!(request.starts_with("GET /key "));
+        assert!(request
+            .to_lowercase()
+            .contains("authorization: bearer test-token"));
+        assert_eq!(usage, expected);
+    }
+}
+
+#[tokio::test]
+async fn groq_catalog_requires_active_free_chat_model() {
+    let (url, wire) = fixture(
+        "200 OK",
+        json!({"data":[
+            {"id":"openai/gpt-oss-20b","active":true,"context_window":131072},
+            {"id":"openai/gpt-oss-120b","active":false},
+            {"id":"openai/gpt-oss-120b"},
+            {"id":"qwen/qwen3.8-27b","active":true},
+            {"id":"openai/gpt-oss-safeguard-20b","active":true},
+            {"id":"other/model","active":true}
+        ]})
+        .to_string(),
+    )
+    .await;
+    let result = discovery::load(&server(url, "groq", "test-token".into()), "ai.models")
+        .await
+        .unwrap();
+    let request = wire.await.unwrap();
+    assert!(request.starts_with("GET /models "));
+    assert!(request
+        .to_lowercase()
+        .contains("authorization: bearer test-token"));
+    let list = result["models"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["id"], "openai/gpt-oss-20b");
+    assert_eq!(list[0]["context"], 131072);
+    assert_eq!(list[0]["vision"], false);
+    assert_eq!(list[1]["vision"], true);
+}
+
+#[tokio::test]
+async fn free_chat_streams_and_rate_limits() {
+    for (provider, id) in [
+        ("openrouter", "openrouter/free"),
+        ("openrouter", "vendor/model:free"),
+        ("groq", "openai/gpt-oss-120b"),
+    ] {
+        let usage = json!({"prompt_tokens":12,"completion_tokens":3});
+        let event = if provider == "groq" {
+            json!({"x_groq":{"usage":usage}})
+        } else {
+            json!({"usage":usage})
+        };
+        let stream = sse(vec![
+            json!({"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}),
+            event,
+        ]) + "data: [DONE]\n\n";
+        let (url, wire) = fixture("200 OK\r\nx-ratelimit-limit-requests: 100\r\nx-ratelimit-remaining-requests: 0\r\nx-ratelimit-limit-tokens: 8000\r\nx-ratelimit-remaining-tokens: unknown",stream).await;
+        let api = server(url, provider, "test-token".into());
+        let input = json!({"model":id,"maxTokens":30,"messages":[{"role":"user","content":"test"}],
+            "cloudConfirmed":true,"groqFreeConfirmed":true,"plugins":[{"id":"web"}],"models":["paid"]});
+        let (_tx, rx) = watch::channel(false);
+        let result = chat(&api, &input, rx, |_| {}).await.unwrap();
+        assert_eq!(result["text"], "OK");
+        assert_eq!(result["stats"]["inputTokens"], 12);
+        assert_eq!(result["stats"]["outputTokens"], 3);
+        let request = wire.await.unwrap();
+        let (head, raw) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /chat/completions "));
+        assert!(head
+            .to_lowercase()
+            .contains("authorization: bearer test-token"));
+        let body: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["model"], id);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("plugins").is_none() && body.get("models").is_none());
+        if provider == "groq" {
+            assert_eq!(body["max_completion_tokens"], 30);
+            assert_eq!(
+                result["stats"]["rateLimit"],
+                json!({
+                "requestsLimit":100,"requestsRemaining":0,"tokensLimit":8000,"tokensRemaining":null})
+            );
+        } else {
+            assert_eq!(
+                body["provider"]["max_price"],
+                json!({"prompt":0,"completion":0,"request":0,"image":0})
+            );
+            assert!(result["stats"].get("rateLimit").is_none());
+        }
+    }
+    let (url, wire) = fixture("429 Too Many Requests\r\nRetry-After: 34", "{}".into()).await;
+    let err = server(url, "groq", "test-token".into())
+        .get("/models")
+        .await
+        .unwrap_err();
+    assert!(err.contains("HTTP 429") && err.contains("34 с"));
+    wire.await.unwrap();
+}
+
+#[tokio::test]
 async fn nvidia_model_list_and_stream() {
     let (url, catalog) = fixture(
         "200 OK",

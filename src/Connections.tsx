@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import {
   cloud,
+  isFreeProvider,
   goTrainingNotice,
   unencryptedRemote,
   num,
@@ -41,6 +42,9 @@ type Props = {
   offline: boolean;
   onNetwork: (offline: boolean) => void;
   onLibrary: () => void;
+  onFree: () => void;
+  onKeyChanged: (provider: Provider) => void;
+  generating: boolean;
   onChat: () => void;
   onError: (message: string) => void;
 };
@@ -49,6 +53,7 @@ const groups: [string, Provider[]][] = [
   ["На компьютере", ["builtin"]],
   ["Серверы", ["lmstudio", "ollama", "compatible"]],
   ["Облако", ["opencode", "nvidia", "openai", "anthropic", "gemini"]],
+  ["Бесплатный доступ", ["openrouter", "groq"]],
 ];
 const effortNames: Record<string, string> = {
   off: "Выключены",
@@ -70,6 +75,9 @@ type Quota = Record<
   { percent: number; resetsAt: string; status: string } | null
 >;
 const cloudInfo: Partial<Record<Provider, string>> = {
+  openrouter:
+    "Для просмотра бесплатных моделей ключ не нужен. Сохраните ключ для чата и проверки дневной квоты.",
+  groq: "Выберите ключ организации на тарифе Free. На других тарифах Groq может взимать плату за те же модели.",
   opencode:
     "Для задач программирования нужен ключ OpenCode Console с доступом к Go. Все модели расходуют общую квоту.",
   nvidia:
@@ -406,6 +414,8 @@ function Connection(props: Props) {
   const builtin = selected === "builtin";
   const go = selected === "opencode";
   const nvidia = selected === "nvidia";
+  const free = isFreeProvider(selected);
+  const publicCatalog = nvidia || selected === "openrouter";
   const remote = cloud(cfg);
   const editable = ["lmstudio", "ollama", "compatible"].includes(selected);
   const [address, setAddress] = useState(cfg.baseUrl);
@@ -430,12 +440,13 @@ function Connection(props: Props) {
   const change = (patch: Partial<Config>) => onChange({ ...cfg, ...patch });
   const blocked =
     (offline && remote) ||
-    (!editable && !go && !nvidia && hasKey === false) ||
+    (!editable && !go && !publicCatalog && !hasKey) ||
     edited ||
     keyBusy;
   const connection = { provider: selected, baseUrl: cfg.baseUrl };
   const busy = checking || quotaBusy || keyBusy;
-  const useManual = manual || !list.length;
+  const useManual = !free && (manual || !list.length);
+  const keyLocked = busy || edited || (free && props.generating);
   const current = useRef(true);
   useEffect(() => {
     current.current = true;
@@ -502,12 +513,13 @@ function Connection(props: Props) {
         key,
       });
       setHasKey(result.hasKey);
+      props.onKeyChanged(selected);
       if (nvidia) return;
       setQuota(null);
       setQuotaError("");
       setInfo("");
       setFailure("");
-      setStale(true);
+      setStale(selected !== "openrouter");
     } catch (e) {
       setKeyError(String(e));
     } finally {
@@ -554,7 +566,7 @@ function Connection(props: Props) {
         available.length
           ? (nvidia
               ? "Публичный каталог NVIDIA. Моделей — "
-              : go && !hasKey
+              : (go && !hasKey) || selected === "openrouter"
                 ? "Общедоступный каталог. Чат-моделей — "
                 : "Сервер ответил. Найдено моделей — ") + available.length
           : "Сервер ответил. Список моделей пуст.",
@@ -620,7 +632,7 @@ function Connection(props: Props) {
             {cloudInfo[selected] && (
               <p className="cn-description">{cloudInfo[selected]}</p>
             )}
-            {nvidia && (
+            {(nvidia || free) && (
               <div className="cn-row">
                 <button
                   className="cn-link"
@@ -628,15 +640,24 @@ function Connection(props: Props) {
                   title={
                     offline
                       ? "Сначала выключите офлайн-режим"
-                      : "Открыть build.nvidia.com в браузере"
+                      : "Открыть страницу ключей в браузере"
                   }
                   onClick={() =>
-                    void rpc("nvidia.keys").catch((e) => onError(String(e)))
+                    void rpc(selected + ".keys").catch((e) =>
+                      onError(String(e)),
+                    )
                   }
                 >
-                  Получить ключ NVIDIA <ArrowUpRight />
+                  Получить ключ {nvidia ? "NVIDIA" : providers[selected]}{" "}
+                  <ArrowUpRight />
                 </button>
-                <span className="cn-note mono">integrate.api.nvidia.com</span>
+                <span className="cn-note mono">
+                  {nvidia
+                    ? "integrate.api.nvidia.com"
+                    : selected === "openrouter"
+                      ? "openrouter.ai"
+                      : "api.groq.com"}
+                </span>
               </div>
             )}
             {editable && (
@@ -708,7 +729,7 @@ function Connection(props: Props) {
                   id="cn-secret"
                   autoComplete="new-password"
                   spellCheck={false}
-                  disabled={edited || busy || removing}
+                  disabled={keyLocked || removing}
                   placeholder={
                     hasKey
                       ? "Введите новый ключ для замены"
@@ -729,7 +750,7 @@ function Connection(props: Props) {
                     </button>
                     <button
                       className="cn-control cn-danger"
-                      disabled={busy}
+                      disabled={keyLocked}
                       onClick={() => void saveKey(true)}
                     >
                       Удалить ключ
@@ -739,7 +760,7 @@ function Connection(props: Props) {
                   <>
                     <button
                       className="cn-control"
-                      disabled={edited || busy}
+                      disabled={keyLocked}
                       onClick={() => void saveKey()}
                     >
                       <KeyRound />
@@ -750,7 +771,7 @@ function Connection(props: Props) {
                         className="cn-control"
                         title="Удалить ключ"
                         aria-label="Удалить ключ"
-                        disabled={edited || busy}
+                        disabled={keyLocked}
                         onClick={() => setRemoving(true)}
                       >
                         <Trash2 />
@@ -784,7 +805,7 @@ function Connection(props: Props) {
                 {offline && remote
                   ? "Отключите офлайн-режим для проверки."
                   : info ||
-                    (nvidia
+                    (publicCatalog
                       ? "Проверяется доступность каталога. Ключ проверяется при отправке сообщения."
                       : "Без запроса к модели")}
               </span>
@@ -808,7 +829,16 @@ function Connection(props: Props) {
           <section className="cn-block">
             <div className="cn-row">
               <h3>Модель</h3>
-              {list.length > 0 && (
+              {free && (
+                <button
+                  className="cn-link"
+                  disabled={busy}
+                  onClick={props.onFree}
+                >
+                  Модели и лимиты <ChevronRight />
+                </button>
+              )}
+              {!free && list.length > 0 && (
                 <button
                   className="cn-link"
                   disabled={busy}
@@ -858,13 +888,15 @@ function Connection(props: Props) {
             ) : (
               <select
                 value={cfg.model}
-                disabled={busy || edited}
+                disabled={busy || edited || !list.length}
                 aria-label="Модель"
                 onChange={(e) => choose(e.target.value)}
               >
                 {!cfg.model && <option value="">Выберите модель</option>}
                 {cfg.model && !model && (
-                  <option value={cfg.model}>{cfg.model} (вручную)</option>
+                  <option value={cfg.model}>
+                    {cfg.model} {free ? "(сохранена)" : "(вручную)"}
+                  </option>
                 )}
                 {list.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -874,14 +906,18 @@ function Connection(props: Props) {
                 ))}
               </select>
             )}
-            {nvidia && cfg.model && (
+            {(nvidia || free) && cfg.model && (
               <div className="cn-row">
                 <span className="cn-note">
                   {!hasKey
-                    ? "Для отправки сообщений сохраните ключ NVIDIA."
+                    ? "Для отправки сообщений сохраните ключ " +
+                      (nvidia ? "NVIDIA" : providers[selected]) +
+                      "."
                     : offline
                       ? "Для чата выключите офлайн-режим."
-                      : "Доступ к выбранной модели зависит от вашей учётной записи NVIDIA."}
+                      : "Доступ к выбранной модели зависит от вашей учётной записи " +
+                        (nvidia ? "NVIDIA" : providers[selected]) +
+                        "."}
                 </span>
                 <button
                   className="cn-control primary"
@@ -936,7 +972,7 @@ function Connection(props: Props) {
         key={cfg.model}
         cfg={cfg}
         model={model}
-        remote={remote}
+        remote={remote && !free}
         change={change}
       />
     </div>

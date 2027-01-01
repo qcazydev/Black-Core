@@ -1,17 +1,14 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import ModelSettings from "./ModelSettings";
 import type { LibraryFolders } from "./modelLibrary";
 import {
   FolderOpen,
   HardDrive,
   Download,
   FilePlus2,
-  Play,
   Square,
   X,
   Check,
-  TriangleAlert,
-  Cpu,
-  ArrowUpRight,
   FolderPlus,
 } from "lucide-react";
 import {
@@ -19,28 +16,16 @@ import {
   type Hardware,
   type Tuning,
   type LocalModel,
-  num,
   gib,
   rpc,
 } from "./api";
-export const defaults: Tuning = { backend: "auto", context: 4096 };
+export const defaults: Tuning = { backend: "cpu", context: 4096 };
 export type DownloadState = {
   name: string;
   bytes: number;
   total: number | null;
 };
-type Estimate = {
-  ram: number;
-  vram: number;
-  freeRam?: number;
-  freeVram?: number;
-  contextMax: number;
-  totalLayers: number;
-  layers: number;
-  kv: number;
-  warning?: string;
-};
-type Props = {
+export type LibraryProps = {
   models: LocalModel[];
   hardware?: Hardware;
   folders: LibraryFolders;
@@ -76,74 +61,18 @@ const popular = [
     "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a",
   ],
 ];
-export default function Library(p: Props) {
+export default function Library(p: LibraryProps) {
   const { models, engine: e, active, profiles } = p;
   const model =
     models.find((i) => i.path === active) ||
     models.find((i) => i.path === e.path) ||
     models[0];
   const opt = profiles[model?.path] || defaults;
-  const [estimate, setEstimate] = useState<Estimate>();
-  const [error, setError] = useState("");
   const [url, setUrl] = useState(""),
     [hash, setHash] = useState("");
   const [adding, setAdding] = useState(false);
   const ready = e.state === "ready" && e.path === model?.path;
-  const update = (patch: Partial<Tuning>) =>
-    p.onProfile(model.path, { ...opt, ...patch });
-  useEffect(() => {
-    setEstimate(undefined);
-    setError("");
-    if (!model || ready) return;
-    let valid = true;
-    const calc = () =>
-      rpc<Estimate>("engine.estimate", { path: model.path, ...opt })
-        .then((res) => {
-          if (valid) {
-            setEstimate(res);
-            setError("");
-          }
-        })
-        .catch((s) => valid && setError(String(s)));
-    const job = setTimeout(calc, 220),
-      timer = setInterval(calc, 6000);
-    return () => {
-      valid = false;
-      clearInterval(timer);
-      clearTimeout(job);
-    };
-  }, [model?.path, opt, e.state, ready]);
   const dl = p.download;
-  const config = (
-    label: string,
-    prop: "context" | "layers" | "threads",
-    min: number,
-    max: number,
-    placeholder: string,
-  ) => (
-    <label>
-      {label}
-      <input
-        type="number"
-        key={model.path + prop}
-        min={min}
-        max={max}
-        placeholder={placeholder}
-        value={opt[prop] ?? ""}
-        onChange={(ev) => {
-          const s = ev.target.value;
-          update({
-            [prop]: s ? Number(s) : prop === "context" ? 0 : undefined,
-          });
-        }}
-        onBlur={() => {
-          const val = opt[prop];
-          if (val != null)
-            update({ [prop]: Math.min(max, Math.max(min, Math.round(val))) });
-        }}
-      />
-    </label>
-  );
   return (
     <div className="page library">
       <header className="pagehead">
@@ -335,132 +264,13 @@ export default function Library(p: Props) {
                 вместе.
               </small>
             )}
-            <h3>Вычисления</h3>
-            <div className="segment">
-              {(["auto", "cuda", "cpu"] as const).map((b, i) => (
-                <button
-                  key={b}
-                  className={opt.backend === b ? "chosen" : ""}
-                  onClick={() => update({ backend: b, layers: undefined })}
-                >
-                  {["Авто", "NVIDIA CUDA", "Только CPU"][i]}
-                </button>
-              ))}
-            </div>
-            <div className="fields">
-              {config(
-                "Контекст, токенов",
-                "context",
-                256,
-                model.contextMax || 1048576,
-                "4096",
-              )}
-              {config("Потоки CPU", "threads", 1, 256, "Авто")}
-              {opt.backend !== "cpu" &&
-                config(
-                  "Слоёв в VRAM",
-                  "layers",
-                  0,
-                  estimate?.totalLayers || model.totalLayers || 999,
-                  "Авто",
-                )}
-            </div>
-            {ready ? (
-              <>
-                <h3>Сейчас занято в системе</h3>
-                <div className="row spread">
-                  <span>Оперативная память</span>
-                  <span className="mono">
-                    {gib(p.hardware?.ram)}{" "}
-                    <em>/ {gib(p.hardware?.ramTotal)}</em>
-                  </span>
-                </div>
-                <div className="row spread">
-                  <span>Видеопамять</span>
-                  <span className="mono">
-                    {gib(p.hardware?.vram)}{" "}
-                    <em>/ {gib(p.hardware?.vramTotal)}</em>
-                  </span>
-                </div>
-              </>
-            ) : (
-              <h3>Оценка памяти</h3>
-            )}
-            {!ready && estimate && (
-              <>
-                <div className="row spread">
-                  <span>Оперативная память</span>
-                  <span className="mono">
-                    {gib(estimate.ram)}{" "}
-                    <em>/ {gib(estimate.freeRam)} свободно</em>
-                  </span>
-                </div>
-                <div className="row spread">
-                  <span>Видеопамять</span>
-                  <span className="mono">
-                    {gib(estimate.vram)}{" "}
-                    <em>/ {gib(estimate.freeVram)} свободно</em>
-                  </span>
-                </div>
-                <small>
-                  Кэш контекста ≈ {gib(estimate.kv)}. Всего слоёв{" "}
-                  {num(estimate.totalLayers, 0)}. Итоговый расход зависит от
-                  движка.
-                </small>
-                {estimate.warning && (
-                  <div className="warnbox row">
-                    <TriangleAlert />
-                    {estimate.warning}
-                  </div>
-                )}
-              </>
-            )}
-            {error && <div className="err">{error}</div>}
-            {e.state === "loading" && (
-              <progress value={e.progress ?? undefined} max={100} />
-            )}
-            {e.error && <div className="err">{e.error}</div>}
-            {ready && (
-              <div className="row bank">
-                <Cpu />
-                {e.backend?.toUpperCase()} · {num(e.context, 0, " ток.")} ·
-                Загрузка{" "}
-                {num(e.loadMs == null ? null : e.loadMs / 1000, 2, " с")}
-                {e.layers != null && " · Слоёв GPU " + e.layers}
-              </div>
-            )}
-            <div className="row actions">
-              {ready && (
-                <button className="primary" onClick={p.chat}>
-                  В чат
-                  <ArrowUpRight />
-                </button>
-              )}
-              <button
-                disabled={
-                  p.busy ||
-                  (!ready && (!estimate || !!error)) ||
-                  e.state === "loading"
-                }
-                className={ready ? "" : "primary"}
-                onClick={() => p.load(model)}
-              >
-                <Play />
-                {e.state === "loading"
-                  ? "Загрузка…"
-                  : ready
-                    ? "Перезагрузить"
-                    : e.state === "ready"
-                      ? "Переключить"
-                      : "Загрузить"}
-              </button>
-              {(e.state === "ready" || e.state === "loading") && (
-                <button disabled={p.busy} onClick={p.unload}>
-                  <Square />
-                  Выгрузить
-                </button>
-              )}
-            </div>
+            <ModelSettings
+              key={model.path}
+              p={p}
+              model={model}
+              opt={opt}
+              ready={ready}
+            />
             {!!e.log?.length && (
               <details>
                 <summary>Журнал движка</summary>

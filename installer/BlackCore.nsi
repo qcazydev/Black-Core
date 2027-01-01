@@ -58,6 +58,8 @@ Var backup
 Var previous
 Var mutex
 
+!include "WorkFolders.nsh"
+
 !macro StopWith text code
   SetErrorLevel ${code}
   MessageBox MB_OK|MB_ICONSTOP "${text}" /SD IDOK
@@ -271,18 +273,11 @@ Section "Black Core"
   Call Preflight
   Call CheckInstallLocation
   Call EnsureWebView
-  StrCpy $stage "$INSTDIR\.bc-stage"
-  StrCpy $backup "$INSTDIR\.bc-backup"
   ClearErrors
   CreateDirectory "$INSTDIR"
+  IfErrors cannot_create_root
+  Call ReserveWorkFolders
   IfErrors cannot_start
-  System::Call 'kernel32::CreateDirectoryW(w "$stage",p0)i.r0'
-  StrCmp $0 0 cannot_start
-  System::Call 'kernel32::CreateDirectoryW(w "$backup",p0)i.r0'
-  ${If} $0 == 0
-    RMDir "$stage"
-    Goto cannot_start
-  ${EndIf}
   SetOverwrite try
   !insertmacro Directories MakeDirectory
   !insertmacro Payload PrepareFile
@@ -338,8 +333,14 @@ stage_failed:
     RMDir "$INSTDIR"
   ${EndIf}
   !insertmacro StopWith "Не удалось завершить установку. Проверьте свободное место и доступ к файлам." 8
+cannot_create_root:
+  !insertmacro StopWith "Не удалось создать папку $INSTDIR. Проверьте права на запись и свободное место." 8
 cannot_start:
-  !insertmacro StopWith "Не удалось создать временную папку. Проверьте права доступа и наличие папок .bc-stage и .bc-backup." 8
+  ${If} $1 == 183
+  ${OrIf} $1 == 80
+    !insertmacro StopWith "Все временные папки заняты. Сохраните резервные копии из $INSTDIR в другом месте и повторите установку." 8
+  ${EndIf}
+  !insertmacro StopWith "Не удалось создать папку $2. Код ошибки Windows — $1. Проверьте права на запись и свободное место." 8
 finish:
 SectionEnd
 

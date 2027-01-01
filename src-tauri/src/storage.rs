@@ -124,6 +124,33 @@ impl Store {
                 )
                 .map_err(err)?;
             }
+            "db.remove" if kind == "project" => {
+                let tx = db.unchecked_transaction().map_err(err)?;
+                let root: Option<String> = tx.query_row(
+                    "SELECT json_extract(value,'$.root') FROM docs WHERE kind='project' AND id=?",
+                    [id], |r| r.get(0)
+                ).optional().map_err(err)?;
+                tx.execute("DELETE FROM docs WHERE kind='project' AND id=?", [id])
+                    .map_err(err)?;
+                tx.execute(
+                    "UPDATE docs SET value=json_remove(value,'$.project')
+                    WHERE kind='chat' AND json_extract(value,'$.project')=?",
+                    [id],
+                )
+                .map_err(err)?;
+                let revoke = if let Some(root) = root {
+                    let removed = tx.execute("DELETE FROM roots WHERE path=?1 AND NOT EXISTS
+                        (SELECT 1 FROM docs WHERE kind='project' AND json_extract(value,'$.root')=?1)",
+                        [&root]).map_err(err)?;
+                    (removed != 0).then_some(root)
+                } else {
+                    None
+                };
+                tx.commit().map_err(err)?;
+                if let Some(root) = revoke {
+                    crate::workspace::revoke(&root);
+                }
+            }
             "db.remove" => {
                 db.execute("DELETE FROM docs WHERE kind=? AND id=?", [kind, id])
                     .map_err(err)?;
@@ -140,6 +167,51 @@ fn err(e: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forget_project_preserves_files_chats_and_profiles() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let marker = root.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let path = root.join("db.sqlite");
+        let prefs =
+            json!({"profiles":{"model":{"backend":"mixed","layers":8,"threads":5,"context":4096}}});
+        {
+            let db = Store::open(&path).unwrap();
+            db.root(root.to_str().unwrap()).unwrap();
+            for (kind, id, value) in [
+                ("project", "p", json!({"root":root})),
+                (
+                    "chat",
+                    "a",
+                    json!({"project":"p","messages":["hello"],"draft":"next"}),
+                ),
+                ("chat", "b", json!({"project":"other"})),
+                ("settings", "main", prefs.clone()),
+            ] {
+                db.call("db.save", &json!({"kind":kind,"id":id,"value":value}))
+                    .unwrap();
+            }
+            db.call("db.remove", &json!({"kind":"project","id":"p"}))
+                .unwrap();
+        }
+        {
+            let db = Store::open(&path).unwrap();
+            assert!(db.roots().unwrap().is_empty());
+            let data = db.call("db.read", &Value::Null).unwrap();
+            assert_eq!(data["project"], json!({}));
+            assert_eq!(
+                data["chat"]["a"],
+                json!({"messages":["hello"],"draft":"next"})
+            );
+            assert_eq!(data["chat"]["b"]["project"], "other");
+            assert_eq!(data["settings"]["main"], prefs);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+        }
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn restart() {
         let path = std::env::temp_dir().join(format!("bc-{}.sqlite", uuid::Uuid::new_v4()));

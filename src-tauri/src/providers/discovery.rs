@@ -1,4 +1,4 @@
-use super::{field, JsonResult, Method, Server};
+use super::{field, free, JsonResult, Method, Server};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 
@@ -282,6 +282,11 @@ fn nvidia_chat_candidate(id: &str, item: &Value) -> bool {
 }
 
 fn catalog_item(provider: &str, item: &Value, props: Option<&Value>) -> Option<Value> {
+    match provider {
+        "openrouter" => return free::openrouter_item(item),
+        "groq" => return free::groq_item(item),
+        _ => {}
+    }
     let id = item["id"].as_str()?.trim();
     if id.is_empty() || (provider == "nvidia" && !nvidia_chat_candidate(id, item)) {
         return None;
@@ -318,8 +323,16 @@ fn catalog_item(provider: &str, item: &Value, props: Option<&Value>) -> Option<V
 
 pub(super) async fn load(server: &Server, op: &str) -> JsonResult {
     if op == "ai.usage" {
+        if server.provider == "openrouter" {
+            let result = server.get("/key").await?;
+            let quota = &result["data"]["free_model_daily_requests"];
+            return Ok(json!({
+                "limit":quota["limit"].as_u64(),
+                "remaining":quota["remaining"].as_u64()
+            }));
+        }
         if server.provider != "opencode" {
-            return Err("Общая квота доступна только для OpenCode Go.".into());
+            return Err("Квота по запросу доступна только для OpenCode Go и OpenRouter.".into());
         }
         return usage(&server.get("/v1/usage").await?);
     }
@@ -364,6 +377,12 @@ pub(super) async fn load(server: &Server, op: &str) -> JsonResult {
     };
     models.sort_by(|a, b| field(a, "id").cmp(field(b, "id")));
     models.dedup_by(|a, b| a["id"] == b["id"]);
+    // Keep the automatic free route easy to find even in a long catalog.
+    if server.provider == "openrouter" {
+        if let Some(index) = models.iter().position(|m| m["id"] == "openrouter/free") {
+            models[..=index].rotate_right(1);
+        }
+    }
     Ok(json!({"models":models,"cloud":server.remote}))
 }
 

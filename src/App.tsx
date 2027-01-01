@@ -13,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Gift,
   HardDrive,
   MessageSquare,
   Minus,
@@ -50,6 +51,7 @@ import Chat, { type Conversation, type Project } from "./Chat";
 import Library from "./Library";
 import Monitor from "./Monitor";
 import Connections from "./Connections";
+import FreeModels from "./FreeModels";
 import Workspace from "./Workspace";
 type Studio = ReturnType<typeof useStudio>;
 const appWindow = getCurrentWindow();
@@ -202,6 +204,7 @@ function Sidebar({
             ["library", "Локальные модели", HardDrive],
             ["connections", "Подключения", Plug],
             ["monitor", "Мониторинг", Activity],
+            ["free", "Бесплатные модели", Gift],
           ] as const
         ).map(([id, label, Icon]) => (
           <button
@@ -229,35 +232,74 @@ function Sidebar({
         {Object.values(a.projects).map((p) => (
           <div
             key={p.id}
-            className={"navline" + (filter === p.id ? " chosen" : "")}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && menu === p.id) {
+                setMenu("");
+                event.stopPropagation();
+              }
+            }}
+            onBlur={(event) => {
+              if (
+                menu === p.id &&
+                !event.currentTarget.contains(event.relatedTarget)
+              )
+                setMenu("");
+            }}
           >
-            <button
-              className="ell"
-              onClick={() => {
-                const on = filter !== p.id;
-                setQ("");
-                setFilter(on ? p.id : undefined);
-                if (on) {
-                  const c = Object.values(a.chats)
-                    .filter((c) => c.project === p.id)
-                    .sort((x, y) => y.at - x.at)[0];
-                  if (c) a.focusChat(c.id);
-                  else a.newChat(p.id);
-                  a.patch({ panel: true });
-                }
-              }}
-              title={p.root}
-            >
-              <Folder />
-              <span className="ell">{p.name}</span>
-            </button>
-            <button
-              className="icon"
-              title="Инструкции проекта"
-              onClick={() => projectEdit(p)}
-            >
-              <SlidersHorizontal />
-            </button>
+            <div className={"navline" + (filter === p.id ? " chosen" : "")}>
+              <button
+                className="ell"
+                onClick={() => {
+                  const on = filter !== p.id;
+                  setQ("");
+                  setFilter(on ? p.id : undefined);
+                  if (on) {
+                    const c = Object.values(a.chats)
+                      .filter((c) => c.project === p.id)
+                      .sort((x, y) => y.at - x.at)[0];
+                    if (c) a.focusChat(c.id);
+                    else a.newChat(p.id);
+                    a.patch({ panel: true });
+                  }
+                }}
+                title={p.root}
+              >
+                <Folder />
+                <span className="ell">{p.name}</span>
+              </button>
+              <button
+                className="icon"
+                title="Действия с проектом"
+                aria-label={`Действия с проектом ${p.name}`}
+                aria-expanded={menu === p.id}
+                onClick={() => setMenu(menu === p.id ? "" : p.id)}
+              >
+                <Ellipsis />
+              </button>
+            </div>
+            {menu === p.id && (
+              <div className="menu projectMenu">
+                <button
+                  onClick={() => {
+                    setMenu("");
+                    projectEdit(p);
+                  }}
+                >
+                  <SlidersHorizontal />
+                  Инструкции проекта
+                </button>
+                <button
+                  disabled={a.busy}
+                  onClick={() => {
+                    setMenu("");
+                    void a.removeProject(p);
+                  }}
+                >
+                  <Trash2 />
+                  Удалить из Black Core
+                </button>
+              </div>
+            )}
           </div>
         ))}
         {!Object.keys(a.projects).length && (
@@ -343,7 +385,7 @@ function Sidebar({
         <Settings2 />
         Настройки
         <span className="fill" />
-        <span className="mono">1.0.4</span>
+        <span className="mono">1.0.6</span>
       </button>
     </aside>
   );
@@ -453,7 +495,7 @@ function Preferences({ a }: { a: Studio }) {
         <ChevronRight />
       </button>
       <h3>О приложении</h3>
-      <p>Black Core 1.0.4 · Windows x64 · llama.cpp</p>
+      <p>Black Core 1.0.6 · Windows x64 · llama.cpp</p>
       <p>
         История, вложения и настройки хранятся на компьютере в SQLite. Ключи API
         сохраняются отдельно в диспетчере учётных данных Windows. Измерения
@@ -532,7 +574,7 @@ function App() {
         }[engine.state]
       : cloud(cfg) && a.offline
         ? "Автономно"
-        : cfg.provider === "nvidia" && a.nvidiaKey === false
+        : a.cloudKey === false
           ? "Нужен ключ API"
           : a.connections[cfg.provider] || "Не проверено";
   const online = state === "Подключено";
@@ -791,12 +833,34 @@ function App() {
                 chat={goChat}
               />
             )}
+            {a.page === "free" && (
+              <FreeModels
+                configs={s.configs}
+                selected={s.provider}
+                models={a.models}
+                discover={a.discover}
+                offline={a.offline}
+                busy={a.busy}
+                groqLimits={a.groqLimits}
+                routerQuota={a.routerQuota}
+                refreshRouterQuota={a.refreshRouterQuota}
+                enableNetwork={() => a.network(false)}
+                configure={(provider) => {
+                  a.select(provider);
+                  a.setPage("connections");
+                }}
+                choose={choose}
+              />
+            )}
             {a.page === "connections" && (
               <Connections
                 configs={s.configs}
                 selected={s.provider}
                 onSelect={a.select}
                 onChange={a.change}
+                onKeyChanged={a.keyChanged}
+                onFree={() => a.setPage("free")}
+                generating={a.busy}
                 models={a.models}
                 discover={a.discover}
                 offline={a.offline}

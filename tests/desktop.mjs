@@ -92,7 +92,9 @@ try {
   assert.ok(sample.ramTotal > 0 && sample.cpu >= 0 && sample.gpuName);
   await shot("home");
   await page.locator(".nav button").nth(0).click();
-  await page.getByText("Только CPU", { exact: true }).click();
+  await page
+    .getByText("Только оперативная память (CPU)", { exact: true })
+    .click();
   await page.getByRole("button", { name: "Загрузить", exact: true }).click();
   await page
     .getByRole("button", { name: "В чат", exact: true })

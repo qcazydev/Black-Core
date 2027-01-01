@@ -1,4 +1,4 @@
-use super::{field, JsonResult};
+use super::{field, free, JsonResult};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
@@ -155,6 +155,13 @@ fn number(data: &Value, name: &str, min: f64, max: f64) -> Result<Option<f64>, S
 }
 
 pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
+    let id = data["model"].as_str().unwrap_or_default();
+    if provider == "openrouter" && !free::openrouter_id(id) {
+        return Err("Выберите openrouter/free или модель OpenRouter с суффиксом :free.".into());
+    }
+    if provider == "groq" && free::groq_name(id).is_none() {
+        return Err("Выберите модель из списка Groq Free.".into());
+    }
     let model = field(data, "model");
     let reasoning = field(data, "reasoning");
     let (system, mut msgs) = messages(data, provider)?;
@@ -199,6 +206,7 @@ pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
     if let Some(value) = max {
         let key = match provider {
             "openai" => "max_output_tokens",
+            "groq" => "max_completion_tokens",
             "ollama" => "num_predict",
             "gemini" => "maxOutputTokens",
             _ => "max_tokens",
@@ -293,6 +301,10 @@ pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
                         body["chat_template_kwargs"] =
                             json!({"enable_thinking": reasoning == "on"});
                     }
+                } else if provider == "openrouter" {
+                    // Bound every supported price dimension, including requests using a stale catalog.
+                    body["provider"] =
+                        json!({"max_price":{"prompt":0,"completion":0,"request":0,"image":0}});
                 } else if !reasoning.is_empty() {
                     body["reasoning_effort"] = reasoning.into();
                 }

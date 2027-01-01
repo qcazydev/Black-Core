@@ -35,237 +35,353 @@ try {
   const middle = "× 60 =";
   const ending = " 120\n~~~";
   const fakeKey = "nvapi-offline-test-placeholder";
-  await page.addInitScript(({ prompt, prefix, middle, ending, fakeKey }) => {
-    let key = 0,
-      callbacks = {},
-      events = {},
-      db = { chat: {}, project: {}, run: {}, settings: {}, offline: true };
-    const continuing = location.search === "?continue";
-    if (location.search === "?nvidia") {
-      window.__nvidiaFixture = {
-        db,
-        hasKey: false,
-        leaked: false,
-        catalogs: [],
-        chats: [],
-      };
-    }
-    if (location.search === "?retry" || continuing) {
-      const path = "C:\\models\\Reasoner.gguf";
-      const config = {
-        provider: "builtin",
-        model: "Reasoner",
-        baseUrl: "",
-        context: 8192,
-        maxTokens: 2048,
-        reasoning: "on",
-      };
-      db.settings.main = {
-        current: "saved",
-        provider: "builtin",
-        active: path,
-        configs: { builtin: config },
-        generations: { [path]: { ...config } },
-        local: [
-          {
-            path,
-            name: config.model,
-            size: 1024 ** 3,
-            estimate: 2 * 1024 ** 3,
-          },
-        ],
-      };
-      const at = Date.now() - 60000;
-      db.chat.saved = {
-        id: "saved",
-        at,
-        title: "Незавершённый ответ",
-        messages: [
-          { id: "question", at, role: "user", content: prompt },
-          {
-            id: "partial",
-            at,
-            role: "assistant",
+  await page.addInitScript(
+    ({ prompt, prefix, middle, ending, fakeKey }) => {
+      let key = 0,
+        callbacks = {},
+        events = {},
+        db = { chat: {}, project: {}, run: {}, settings: {}, offline: true };
+      const continuing = location.search === "?continue";
+      if (location.search === "?nvidia") {
+        window.__nvidiaFixture = {
+          db,
+          hasKey: false,
+          leaked: false,
+          catalogs: [],
+          chats: [],
+        };
+      }
+      if (location.search === "?free") {
+        window.__freeFixture = {
+          db,
+          keys: { openrouter: false, groq: false },
+          catalogs: [],
+          usage: [],
+          chats: [],
+          leaked: false,
+        };
+      }
+      if (location.search === "?retry" || continuing) {
+        const path = "C:\\models\\Reasoner.gguf";
+        const config = {
+          provider: "builtin",
+          model: "Reasoner",
+          baseUrl: "",
+          context: 8192,
+          maxTokens: 2048,
+          reasoning: "on",
+        };
+        db.settings.main = {
+          current: "saved",
+          provider: "builtin",
+          active: path,
+          configs: { builtin: config },
+          generations: { [path]: { ...config } },
+          local: [
+            {
+              path,
+              name: config.model,
+              size: 1024 ** 3,
+              estimate: 2 * 1024 ** 3,
+            },
+          ],
+        };
+        const at = Date.now() - 60000;
+        db.chat.saved = {
+          id: "saved",
+          at,
+          title: "Незавершённый ответ",
+          messages: [
+            { id: "question", at, role: "user", content: prompt },
+            {
+              id: "partial",
+              at,
+              role: "assistant",
+              model: config.model,
+              content: continuing ? prefix : "",
+              reasoning: "Сначала переведу часы в минуты…",
+              truncated: true,
+              stats: { outputTokens: 2048 },
+            },
+          ],
+        };
+        window.__retryFixture = {
+          db,
+          calls: [],
+          engine: {
+            state: "ready",
             model: config.model,
-            content: continuing ? prefix : "",
-            reasoning: "Сначала переведу часы в минуты…",
-            truncated: true,
-            stats: { outputTokens: 2048 },
+            path,
+            context: config.context,
+            backend: "cpu",
+            log: [],
           },
-        ],
+        };
+      }
+      const folder = {
+        dir: "C:\\test",
+        settings: db.settings,
+        scans: 0,
+        watched: 0,
+        imports: 0,
+        drop: (paths) =>
+          events["tauri://drag-drop"]({
+            payload: { paths, position: { x: 200, y: 200 } },
+          }),
+        models: [],
       };
-      window.__retryFixture = {
-        db,
-        calls: [],
-        engine: {
-          state: "ready",
-          model: config.model,
-          path,
-          context: config.context,
-          backend: "cpu",
-          log: [],
+      window.__modelFolderFixture = folder;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+        unregisterListener: () => {},
+      };
+      window.__TAURI_INTERNALS__ = {
+        metadata: {
+          currentWindow: { label: "main" },
+          currentWebview: { label: "main" },
         },
-      };
-    }
-    const folder = {
-      dir: "C:\\test",
-      settings: db.settings,
-      scans: 0,
-      watched: 0,
-      imports: 0,
-      drop: (paths) =>
-        events["tauri://drag-drop"]({
-          payload: { paths, position: { x: 200, y: 200 } },
-        }),
-      models: [],
-    };
-    window.__modelFolderFixture = folder;
-    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
-    window.__TAURI_INTERNALS__ = {
-      metadata: {
-        currentWindow: { label: "main" },
-        currentWebview: { label: "main" },
-      },
-      transformCallback(f) {
-        callbacks[++key] = f;
-        return key;
-      },
-      unregisterCallback() {},
-      async invoke(cmd, { op, data, event, handler }) {
-        if (cmd === "plugin:event|listen") {
-          events[event] = callbacks[handler];
-          return handler;
-        }
-        if (cmd !== "rpc") return;
-        const nv = window.__nvidiaFixture;
-        if (nv && op !== "ai.key" && JSON.stringify(data)?.includes(fakeKey))
-          nv.leaked = true;
-        switch (op) {
-          case "db.read":
-            return structuredClone(db);
-          case "db.samples":
-            return [];
-          case "db.save":
-            db[data.kind][data.id] = data.value;
-            return null;
-          case "db.remove":
-            delete db[data.kind][data.id];
-            return null;
-          case "monitor":
-            return { at: Date.now() };
-          case "engine.status":
-            return window.__retryFixture?.engine ?? { state: "idle", log: [] };
-          case "pick":
-            if (data.kind === "models") return folder.dir;
-            throw Error("Unexpected picker: " + data.kind);
-          case "engine.scan":
-            if (data.path) {
-              folder.imports++;
+        transformCallback(f) {
+          callbacks[++key] = f;
+          return key;
+        },
+        unregisterCallback() {},
+        async invoke(cmd, { op, data, event, handler }) {
+          if (cmd === "plugin:event|listen") {
+            events[event] = callbacks[handler];
+            return handler;
+          }
+          if (cmd !== "rpc") return;
+          const nv = window.__nvidiaFixture;
+          if (nv && op !== "ai.key" && JSON.stringify(data)?.includes(fakeKey))
+            nv.leaked = true;
+          const free = window.__freeFixture;
+          const freeProvider = free && Object.hasOwn(free.keys, data?.provider);
+          if (
+            free &&
+            op !== "ai.key" &&
+            JSON.stringify(data)?.includes(fakeKey)
+          )
+            free.leaked = true;
+          switch (op) {
+            case "db.read":
+              return structuredClone(db);
+            case "db.samples":
+              return [];
+            case "db.save":
+              db[data.kind][data.id] = data.value;
+              return null;
+            case "db.remove":
+              delete db[data.kind][data.id];
+              return null;
+            case "monitor":
+              return { at: Date.now() };
+            case "engine.status":
+              return (
+                window.__retryFixture?.engine ?? { state: "idle", log: [] }
+              );
+            case "pick":
+              if (data.kind === "models") return folder.dir;
+              throw Error("Unexpected picker: " + data.kind);
+            case "engine.scan":
+              if (data.path) {
+                folder.imports++;
+                return {
+                  dir: "C:\\drop",
+                  models: [
+                    {
+                      name: "Dropped",
+                      path: "C:\\drop\\Dropped-00001-of-00002.gguf",
+                      parts: 2,
+                      size: 1024 ** 3,
+                      estimate: 2 * 1024 ** 3,
+                    },
+                  ],
+                };
+              }
+              if (!data?.dir) return { dir: "C:\\library", models: [] };
+              if (data.dir !== folder.dir)
+                throw Error("Unexpected model folder: " + data.dir);
+              folder.scans++;
+              if (data.watch === true) folder.watched++;
               return {
-                dir: "C:\\drop",
-                models: [
-                  {
-                    name: "Dropped",
-                    path: "C:\\drop\\Dropped-00001-of-00002.gguf",
-                    parts: 2,
-                    size: 1024 ** 3,
-                    estimate: 2 * 1024 ** 3,
-                  },
-                ],
+                dir: folder.dir,
+                models:
+                  data.watch === true ? structuredClone(folder.models) : [],
+                rejected: [],
               };
-            }
-            if (!data?.dir) return { dir: "C:\\library", models: [] };
-            if (data.dir !== folder.dir)
-              throw Error("Unexpected model folder: " + data.dir);
-            folder.scans++;
-            if (data.watch === true) folder.watched++;
-            return {
-              dir: folder.dir,
-              models: data.watch === true ? structuredClone(folder.models) : [],
-              rejected: [],
-            };
-          case "engine.estimate":
-            return {
-              ram: 1024 ** 3,
-              vram: 0,
-              freeRam: 8 * 1024 ** 3,
-              freeVram: 4 * 1024 ** 3,
-              kv: 128 * 1024 ** 2,
-              contextMax: 8192,
-              totalLayers: 16,
-              layers: 0,
-              warning: null,
-            };
-          case "ai.key":
-            if (nv && data.provider === "nvidia") {
-              if ("key" in data) nv.hasKey = data.key === fakeKey;
-              return { hasKey: nv.hasKey };
-            }
-            return { hasKey: false };
-          case "ai.models":
-            if (nv && data.provider === "nvidia") {
-              nv.catalogs.push(structuredClone(data));
-              if (db.offline) throw Error("NVIDIA unavailable");
+            case "engine.recommend":
               return {
-                models: [
-                  { id: "vendor/test-model", name: "First" },
-                  { id: "nvidia/test-chat", name: "Second", context: 8192 },
-                ],
+                hardware: { cores: 4, logical: 8, cuda: true },
+                profile: {
+                  backend: "mixed",
+                  layers: 6,
+                  threads: 4,
+                  context: 4096,
+                },
+                ram: 1024 ** 3,
+                vram: 512 * 1024 ** 2,
+                kv: 128 * 1024 ** 2,
               };
-            }
-            return {
-              models:
-                data.provider === "ollama"
-                  ? [
-                      {
-                        id: "fixture-local",
-                        name: "fixture-local",
-                        tools: true,
+            case "engine.estimate":
+              return {
+                cpu: "Test",
+                cores: 4,
+                logical: 8,
+                cuda: true,
+                quant: "Q4_K_M",
+                arch: "llama",
+                totalRam: 16 * 1024 ** 3,
+                totalVram: 4 * 1024 ** 3,
+                ramReserve: 1024 ** 3,
+                vramReserve: 512 * 1024 ** 2,
+                maxGpu: 6,
+                mixedLayers: 6,
+                backend: data.backend,
+                blocked: data.backend === "gpu",
+                ram: 1024 ** 3,
+                vram: 0,
+                freeRam: 8 * 1024 ** 3,
+                freeVram: 4 * 1024 ** 3,
+                kv: 128 * 1024 ** 2,
+                contextMax: 8192,
+                totalLayers: 16,
+                layers: data.layers ?? 0,
+                warning: data.backend === "gpu" ? "Не хватает VRAM" : null,
+              };
+            case "ai.key":
+              if (freeProvider) {
+                if ("key" in data)
+                  free.keys[data.provider] = data.key === fakeKey;
+                return { hasKey: free.keys[data.provider] };
+              }
+              if (nv && data.provider === "nvidia") {
+                if ("key" in data) nv.hasKey = data.key === fakeKey;
+                return { hasKey: nv.hasKey };
+              }
+              return { hasKey: false };
+            case "ai.usage":
+              if (free) free.usage.push(data.provider);
+              if (
+                db.offline ||
+                data.provider !== "openrouter" ||
+                !free?.keys.openrouter
+              )
+                throw Error("Unexpected quota request");
+              return { limit: 50, remaining: 37 };
+            case "ai.models":
+              if (freeProvider) {
+                free.catalogs.push(data.provider);
+                const groq = data.provider === "groq";
+                if (db.offline || (groq && !free.keys.groq))
+                  throw Error("Catalog unavailable");
+                return {
+                  models: groq
+                    ? [
+                        {
+                          id: "openai/gpt-oss-20b",
+                          name: "GPT OSS",
+                          context: 131072,
+                          tools: true,
+                          vision: false,
+                        },
+                      ]
+                    : [
+                        { id: "openrouter/free", name: "Free Router" },
+                        {
+                          id: "vendor/test-chat:free",
+                          name: "Sample Model",
+                          context: 8192,
+                          tools: true,
+                          vision: false,
+                        },
+                      ],
+                };
+              }
+              if (nv && data.provider === "nvidia") {
+                nv.catalogs.push(structuredClone(data));
+                if (db.offline) throw Error("NVIDIA unavailable");
+                return {
+                  models: [
+                    { id: "vendor/test-model", name: "First" },
+                    { id: "nvidia/test-chat", name: "Second", context: 8192 },
+                  ],
+                };
+              }
+              return {
+                models:
+                  data.provider === "ollama"
+                    ? [
+                        {
+                          id: "fixture-local",
+                          name: "fixture-local",
+                          tools: true,
+                        },
+                      ]
+                    : [],
+              };
+            case "ai.chat":
+              if (free) {
+                free.chats.push(structuredClone(data));
+                if (db.offline || !free.keys[data.provider])
+                  throw Error("Cloud chat unavailable");
+                if (data.provider === "groq")
+                  return {
+                    text: "Ответ Groq",
+                    stats: {
+                      outputTokens: 10,
+                      rateLimit: {
+                        requestsLimit: 100,
+                        requestsRemaining: 77,
+                        tokensLimit: 8000,
+                        tokensRemaining: 6789,
                       },
-                    ]
-                  : [],
-            };
-          case "ai.chat":
-            if (nv) {
-              nv.chats.push(structuredClone(data));
-              if (db.offline || !nv.hasKey) throw Error("NVIDIA unavailable");
-            }
-            window.__retryFixture?.calls.push(structuredClone(data));
-            if (continuing) {
-              const attempt = window.__retryFixture.calls.length;
-              if (attempt === 1) throw Error("Не удалось продолжить ответ");
-              const text = attempt === 2 ? middle : ending;
-              events.delta({ payload: { id: data.id, text } });
-              // Pause before the final result so the test can inspect the stream.
-              if (attempt === 2)
-                await new Promise((resolve) => {
-                  window.__releaseChunk = resolve;
-                });
+                    },
+                    edits: [],
+                  };
+              }
+              if (nv) {
+                nv.chats.push(structuredClone(data));
+                if (db.offline || !nv.hasKey) throw Error("NVIDIA unavailable");
+              }
+              window.__retryFixture?.calls.push(structuredClone(data));
+              if (continuing) {
+                const attempt = window.__retryFixture.calls.length;
+                if (attempt === 1) throw Error("Не удалось продолжить ответ");
+                const text = attempt === 2 ? middle : ending;
+                events.delta({ payload: { id: data.id, text } });
+                // Pause before the final result so the test can inspect the stream.
+                if (attempt === 2)
+                  await new Promise((resolve) => {
+                    window.__releaseChunk = resolve;
+                  });
+                return {
+                  text,
+                  stats: { outputTokens: 4 },
+                  truncated: attempt === 2,
+                  edits: [],
+                };
+              }
+              events.delta({
+                payload: { id: data.id, text: "Тестовый ответ" },
+              });
               return {
-                text,
-                stats: { outputTokens: 4 },
-                truncated: attempt === 2,
+                text: "Тестовый ответ\\n\\n~~~js\\nconst x = 1\\n~~~".replaceAll(
+                  "\\n",
+                  "\n",
+                ),
+                stats: { outputTokens: 20 },
                 edits: [],
               };
-            }
-            events.delta({ payload: { id: data.id, text: "Тестовый ответ" } });
-            return {
-              text: "Тестовый ответ\\n\\n~~~js\\nconst x = 1\\n~~~".replaceAll(
-                "\\n",
-                "\n",
-              ),
-              stats: { outputTokens: 20 },
-              edits: [],
-            };
-          case "network":
-            db.offline = data.offline;
-            return data.offline;
-          default:
-            throw Error(op);
-        }
-      },
-    };
-  }, { prompt: retryPrompt, prefix, middle, ending, fakeKey });
+            case "network":
+              db.offline = data.offline;
+              return data.offline;
+            default:
+              throw Error(op);
+          }
+        },
+      };
+    },
+    { prompt: retryPrompt, prefix, middle, ending, fakeKey },
+  );
   await page.goto("http://localhost:5173");
   await page.waitForLoadState("networkidle");
   await shot("home");
@@ -311,6 +427,31 @@ try {
   await splitInfo.waitFor();
   assert.equal(await libraryRows.count(), 1);
   assert.equal(await libraryRows.locator(".ell").innerText(), "Fixture");
+  await button("Только видеопамять (GPU)").click();
+  await button("Выбрать смешанный режим").waitFor();
+  assert.ok(await button("Загрузить").isDisabled());
+  await button("Выбрать смешанный режим").click();
+  const slider = page.getByRole("slider", { name: "Слоёв на GPU" });
+  await slider.press("ArrowRight");
+  assert.equal(await slider.inputValue(), "7");
+  await button("Автоподбор настроек").click();
+  await button("Применить").waitFor();
+  assert.equal(await slider.inputValue(), "7");
+  assert.equal(await page.locator(".advanced").getAttribute("open"), null);
+  await button("Применить").click();
+  assert.equal(await slider.inputValue(), "6");
+  await page.waitForFunction(() =>
+    Object.values(window.__modelFolderFixture.settings.main.profiles).some(
+      (v) => v.threads === 4 && v.layers === 6,
+    ),
+  );
+  await page.locator(".advanced summary").click();
+  assert.equal(await page.getByLabel("Потоки CPU").inputValue(), "4");
+  await button("Только оперативная память (CPU)").click();
+  assert.equal(await slider.count(), 0);
+  console.log(
+    "PASS. GPU preflight, mixed slider, recommendation preview, explicit apply, CPU.",
+  );
   await refreshFolder(false);
   await splitInfo.waitFor({ state: "detached" });
   await libraryRows.waitFor({ state: "detached" });
@@ -397,7 +538,7 @@ try {
     await input.inputValue(),
     "Проверка отправки при открытой панели",
   );
-  for (const i of [0, 1, 2]) {
+  for (const i of [0, 1, 2, 3]) {
     await page.locator(".nav button").nth(i).click();
     assert.equal(
       await page
@@ -513,7 +654,9 @@ try {
   assert.equal(saved.generations[resumed.engine.path].reasoning, "on");
   assert.equal(saved.configs.builtin.maxTokens, 2048);
   assert.deepEqual(errors, []);
-  console.log("PASS. Continuations preserve one reply across errors and limits.");
+  console.log(
+    "PASS. Continuations preserve one reply across errors and limits.",
+  );
 
   await page.goto("http://localhost:5173/?nvidia");
   await page.locator(".nav button").nth(1).click();
@@ -540,7 +683,10 @@ try {
   await button("Сохранить").click();
   await page.getByText("Сохранён в Windows", { exact: true }).waitFor();
   assert.equal(await secret.inputValue(), "");
-  assert.equal(await page.getByLabel("Модель", { exact: true }).inputValue(), "nvidia/test-chat");
+  assert.equal(
+    await page.getByLabel("Модель", { exact: true }).inputValue(),
+    "nvidia/test-chat",
+  );
   assert.ok(await button("В чат").isEnabled());
   await offline.click();
   await page.locator(".back").click();
@@ -552,7 +698,8 @@ try {
     .filter({ hasText: /автономном режиме/ })
     .waitFor();
   await page.keyboard.press("Escape");
-  const sentChats = () => page.evaluate(() => window.__nvidiaFixture.chats.length);
+  const sentChats = () =>
+    page.evaluate(() => window.__nvidiaFixture.chats.length);
   assert.equal(await sentChats(), 0);
   await page.getByTitle("Автономный режим", { exact: true }).click();
   await page.getByTitle("Сеть разрешена", { exact: true }).waitFor();
@@ -583,6 +730,138 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     "PASS. NVIDIA API key isolation, offline mode, catalog, model and chat confirmation.",
+  );
+
+  await page.goto("http://localhost:5173/?free");
+  const free = page.locator(".free-models");
+  const openFree = () =>
+    page
+      .locator(".nav")
+      .getByText("Бесплатные модели", { exact: true })
+      .click();
+  const refresh = free.getByRole("button", { name: "Обновить модели" });
+  const chooseFree = free.getByRole("button", { name: "В чат" });
+  const search = free.getByPlaceholder("Поиск по названию или ID");
+  const freeState = () => page.evaluate(() => window.__freeFixture);
+  const saveKey = async (provider) => {
+    await free.getByRole("button", { name: "Настроить ключ" }).click();
+    await page.locator(".cn-brand h2").filter({ hasText: provider }).waitFor();
+    assert.equal(await secret.getAttribute("type"), "password");
+    assert.equal(await button("Ввести вручную").count(), 0);
+    await secret.fill(fakeKey);
+    await button("Сохранить").click();
+    await page.getByText("Сохранён в Windows", { exact: true }).waitFor();
+    assert.equal(await secret.inputValue(), "");
+    await openFree();
+    await free.getByText(provider, { exact: true }).first().click();
+  };
+  await openFree();
+  await refresh.waitFor();
+  assert.ok(await refresh.isDisabled());
+  await free.getByRole("button", { name: "Разрешить сеть" }).click();
+  await refresh.click({ trial: true });
+  assert.deepEqual((await freeState()).catalogs, []);
+  await refresh.click();
+  await free.getByText("Sample Model", { exact: true }).waitFor();
+  assert.ok(await chooseFree.first().isDisabled());
+  assert.deepEqual((await freeState()).usage, []);
+  await saveKey("OpenRouter");
+  await refresh.click();
+  await free
+    .getByText(/\b37\b/)
+    .first()
+    .waitFor();
+  assert.equal(await chooseFree.count(), 2);
+  await search.fill("sample");
+  assert.equal(await chooseFree.count(), 1);
+  await search.fill("TEST-CHAT");
+  assert.equal(await chooseFree.count(), 1);
+  await shot("free-openrouter");
+  await chooseFree.click();
+  await page.locator(".cloudline").filter({ hasText: "OpenRouter" }).waitFor();
+  assert.equal((await freeState()).chats.length, 0);
+  await input.fill("Проверка OpenRouter");
+  await input.press("Enter");
+  await page.locator("article.assistant .snippet").waitFor();
+  const [routerChat] = (await freeState()).chats;
+  assert.equal(routerChat.provider, "openrouter");
+  assert.equal(routerChat.model, "vendor/test-chat:free");
+  assert.equal(routerChat.cloudConfirmed, true);
+  assert.ok(!routerChat.groqFreeConfirmed);
+
+  await openFree();
+  await free
+    .getByText(/\b37\b/)
+    .first()
+    .waitFor();
+  await free.getByText("Groq", { exact: true }).first().click();
+  assert.ok(await refresh.isDisabled());
+  await saveKey("Groq");
+  await refresh.click();
+  await free.getByText("GPT OSS", { exact: true }).waitFor();
+  await chooseFree.click();
+  await page.locator(".cloudline").filter({ hasText: "Groq" }).waitFor();
+  dialogs.length = 0;
+  allowDialog = false;
+  await input.fill("Проверка Groq");
+  await input.press("Enter");
+  assert.ok(
+    dialogs.some((message) => /Groq/.test(message) && /Free/.test(message)),
+  );
+  assert.equal((await freeState()).chats.length, 1);
+  assert.equal(await input.inputValue(), "Проверка Groq");
+  allowDialog = true;
+  await input.press("Enter");
+  await page
+    .locator("article.assistant")
+    .filter({ hasText: "Ответ Groq" })
+    .waitFor();
+  await openFree();
+  await free.getByText("Groq", { exact: true }).first().click();
+  await free
+    .getByText(/\b77\b/)
+    .first()
+    .waitFor();
+  assert.match((await free.innerText()).replace(/\s/g, ""), /6789/);
+  await shot("free-groq");
+  const result = await freeState();
+  assert.deepEqual(result.catalogs, ["openrouter", "openrouter", "groq"]);
+  assert.deepEqual(result.usage, ["openrouter"]);
+  assert.equal(result.chats.length, 2);
+  assert.equal(result.chats[1].provider, "groq");
+  assert.equal(result.chats[1].model, "openai/gpt-oss-20b");
+  assert.equal(result.chats[1].cloudConfirmed, true);
+  assert.equal(result.chats[1].groqFreeConfirmed, true);
+  assert.equal(result.leaked, false);
+  assert.ok(!JSON.stringify(result.db).includes(fakeKey));
+  // Credentials and per-account quota snapshots must be invalidated together.
+  for (const name of ["Groq", "OpenRouter"]) {
+    await free.getByRole("button", { name, exact: true }).click();
+    await free.getByRole("button", { name: "Настроить ключ" }).click();
+    await button("Удалить ключ").click();
+    await page.locator(".cn-danger").click();
+    await page
+      .getByText("Сохранён в Windows", { exact: true })
+      .waitFor({ state: "detached" });
+    await openFree();
+    await free.getByRole("button", { name, exact: true }).click();
+    if (name === "Groq") {
+      assert.equal(await chooseFree.count(), 0);
+      assert.ok(await refresh.isDisabled());
+    } else {
+      assert.equal(await chooseFree.count(), 2);
+      assert.ok(await chooseFree.first().isDisabled());
+    }
+    assert.doesNotMatch(
+      await free.locator(".free-limits").innerText(),
+      /\b(37|77)\b/,
+    );
+    assert.equal(await free.locator(".free-balance").count(), 0);
+  }
+  assert.deepEqual((await freeState()).usage, ["openrouter"]);
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS. OpenRouter and Groq catalogs, search, offline mode, isolated keys, quota and consent.",
   );
 } finally {
   await browser.close();

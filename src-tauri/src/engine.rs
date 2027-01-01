@@ -1,5 +1,6 @@
 //! Private, loopback-only llama.cpp instance. Files contain data and are never
 //! used as command lines. The caller only receives model IDs, never the token.
+mod tuning;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -90,6 +91,8 @@ struct Info {
     layers: Option<u64>,
     context: Option<u64>,
     kv_bytes: Option<u64>,
+    file_type: Option<u64>,
+    weights: Option<tuning::Weights>,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Split {
@@ -282,6 +285,14 @@ impl<R: Read + Seek> Header<R> {
         Ok(Info {
             size,
             layers,
+            file_type: map.get("general.file_type").copied(),
+            weights: self
+                .tensor_sizes(
+                    tensors,
+                    size,
+                    map.get("general.alignment").copied().unwrap_or(32),
+                )
+                .ok(),
             context: value("context_length"),
             kv_bytes,
             tensors,
@@ -371,6 +382,10 @@ fn inspect_using(path: &Path, mut inspect_file: impl FnMut(&Path) -> Result<Info
         {
             return Err(format!("Часть {number} из {count} не соответствует набору GGUF. Проверьте имена и метаданные частей."));
         }
+        info.weights = info.weights.zip(part.weights).and_then(|(mut a, b)| {
+            a.combine(b)?;
+            Some(a)
+        });
         info.size = info
             .size
             .checked_add(part.size)
@@ -552,79 +567,14 @@ fn scan(dir: PathBuf, input: Value) -> Json {
     models.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(json!({"dir":root,"models":models,"rejected":rejected}))
 }
-fn estimate(input: &Value) -> Json {
+fn estimate(input: &Value, runtime: &Path) -> Json {
     let info = inspect(&model_path(input)?)?;
-    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    let free_ram = (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys);
-    let free_vram = crate::monitor::gpu_memory().map(|(free, _)| free);
-    let ctx = context(input);
-    let kv = info.kv_bytes.map(|n| n.saturating_mul(ctx));
-    let total = info.layers.map(|n| n + 1);
-    let gpu = input["layers"].as_u64() != Some(0)
-        && match input["backend"].as_str() {
-            Some("cpu") => false,
-            Some("cuda") => true,
-            _ => free_vram.is_some(),
-        };
-    let footprint = info.size.saturating_add(kv.unwrap_or(0));
-    let layers = if gpu {
-        total.and_then(|n| {
-            input["layers"]
-                .as_u64()
-                .or_else(|| {
-                    Some(
-                        free_vram?
-                            .saturating_sub((1024 + 256) * MIB)
-                            .saturating_mul(n)
-                            / footprint.max(1),
-                    )
-                })
-                .map(|l| l.min(n))
-        })
-    } else {
-        Some(0)
-    };
-    let gpu_bytes = match layers {
-        Some(0) => Some(0),
-        Some(n) => total.map(|t| footprint.saturating_mul(n) / t),
-        None => None,
-    };
-    let vram = gpu_bytes.map(|b| {
-        if b > 0 {
-            b.saturating_add(256 * MIB)
-        } else {
-            0
-        }
-    });
-    let ram = footprint
-        .saturating_sub(gpu_bytes.unwrap_or(0))
-        .saturating_add(384 * MIB);
-    let mut warnings = vec![];
-    if info.context.is_some_and(|n| n < ctx) {
-        warnings.push("Контекст больше обученного окна модели.")
-    }
-    if free_ram.is_some_and(|n| n < ram) {
-        warnings.push("Может не хватить оперативной памяти.")
-    }
-    if gpu && free_vram.is_none() {
-        warnings.push("Не удалось определить доступную видеопамять.")
-    }
-    if gpu && (layers == Some(0) || vram.zip(free_vram).is_some_and(|(v, f)| v > f)) {
-        warnings
-            .push("Для ускорения может не хватить VRAM. Уменьшите контекст или число слоёв на GPU.")
-    }
-    if kv.is_none() {
-        warnings.push("Размер кэша KV неизвестен. Оценка учитывает только веса и служебную память.")
-    }
-    Ok(
-        json!({"ram":ram, "vram":vram, "freeRam":free_ram, "freeVram":free_vram, "kv":kv, "layers":layers,
-              "totalLayers":total,"contextMax":info.context,"warning":(!warnings.is_empty()).then(||warnings.join(" "))}),
-    )
+    tuning::assess(&info, &tuning::hardware(runtime)?, input)
 }
 
 #[derive(Default)]
 struct StartupLog {
+    gpu_buffers: u64,
     lines: VecDeque<String>,
     layers: Option<u64>,
     progress: Option<f64>,
@@ -635,6 +585,17 @@ impl StartupLog {
     fn push(&mut self, line: String) {
         if self.finished {
             return;
+        }
+        if let Some((label, amount)) = line.split_once("buffer size =") {
+            if label.split_whitespace().any(|token| token == "CUDA0") {
+                if let Some(mib) = amount
+                    .trim()
+                    .strip_suffix(" MiB")
+                    .and_then(|s| s.parse::<f64>().ok())
+                {
+                    self.gpu_buffers = self.gpu_buffers.saturating_add((mib * MIB as f64) as u64);
+                }
+            }
         }
         if let Some((_, tail)) = line.split_once("offloaded ") {
             if let Some((count, _)) = tail.split_once('/') {
@@ -665,6 +626,7 @@ struct Runtime {
     url: String,
     path: PathBuf,
     backend: String,
+    profile: Value,
     ctx: u64,
     started: Instant,
     load_ms: Option<u64>,
@@ -715,7 +677,7 @@ impl Controller {
             return json!({
                 "state": if ready {"ready"} else {"loading"},
                 "model": name(&s.path), "path":s.path, "pid":s.child.id(), "backend":s.backend,
-                "context":s.ctx, "error":null, "log":log.lines, "loadMs":s.load_ms,
+                "profile":s.profile,"gpuBuffers":log.gpu_buffers,"context":s.ctx, "error":null, "log":log.lines, "loadMs":s.load_ms,
                 "layers":if s.backend=="cpu" { Some(0) } else {log.layers},
                 "progress":if ready {Some(100.)} else {log.progress}
             });
@@ -847,25 +809,12 @@ fn launch(folder: &Path, path: &Path, backend: &str, input: &Value) -> Result<Ru
     if let Some(n) = input["threads"].as_u64().filter(|n| *n != 0) {
         cmd.arg("--threads").arg(n.min(256).to_string());
     }
+    cmd.args(["--fit", "off", "--gpu-layers"])
+        .arg(input["layers"].as_u64().unwrap_or(0).to_string());
     if backend == "cuda" {
-        let layers = input["layers"]
-            .as_u64()
-            .map(|n| n.min(8193).to_string())
-            .unwrap_or("auto".into());
-        cmd.args([
-            "--device",
-            "CUDA0",
-            "--verbosity",
-            "4",
-            "--fit",
-            "on",
-            "--fit-target",
-            "1024",
-            "--gpu-layers",
-            &layers,
-        ]);
+        cmd.args(["--device", "CUDA0", "--verbosity", "4"]);
     } else {
-        cmd.args(["--device", "none", "--fit", "off"]);
+        cmd.args(["--device", "none"]);
     }
     let started = Instant::now();
     let mut child = cmd
@@ -914,6 +863,7 @@ fn launch(folder: &Path, path: &Path, backend: &str, input: &Value) -> Result<Ru
         url: format!("http://127.0.0.1:{port}"),
         path: path.into(),
         backend: backend.into(),
+        profile: json!({"backend":input["backend"],"layers":input["layers"],"threads":input["threads"],"context":ctx}),
         ctx,
         started,
         load_ms: None,
@@ -1037,90 +987,64 @@ async fn ready(id: u64) -> Result<()> {
         }
         let s = ctl.server.as_mut().ok_or("Модель выгружена")?;
         lock(&s.log).finished = true;
-        if s.backend == "cuda" && lock(&s.log).layers == Some(0) {
-            return Err(
-                "Модель не поместилась в VRAM. Уменьшите контекст или выберите режим CPU.".into(),
-            );
+        if s.backend == "cuda" && lock(&s.log).layers != s.profile["layers"].as_u64() {
+            return Err("llama.cpp не подтвердил запрошенное число слоёв на GPU. Уменьшите число слоёв или выберите CPU.".into());
         }
         s.load_ms = Some(s.started.elapsed().as_millis() as u64);
         return Ok(());
     }
 }
 
-async fn load(runtime: PathBuf, input: Value) -> Json {
-    let path = model_path(&input)?;
-    let requested = input["backend"].as_str().unwrap_or("auto");
-    if !matches!(requested, "cpu" | "cuda" | "auto") {
-        return Err("Выберите CPU, CUDA или автоматический режим".into());
-    }
+async fn load(runtime: PathBuf, mut input: Value) -> Json {
+    let path = first_path(&model_path(&input)?);
     let previous = lock(&ENGINE).generation;
-    let probe_path = path.clone();
-    let (info, nvidia) = tokio::task::spawn_blocking(move || {
-        (inspect(&probe_path), crate::monitor::gpu_memory().is_some())
+    let (runtime, plan) = tokio::task::spawn_blocking(move || {
+        let checked = estimate(&input, &runtime)?;
+        if checked["blocked"] == true {
+            return Err(checked["warning"]
+                .as_str()
+                .unwrap_or("Недостаточно памяти")
+                .to_string());
+        }
+        input["backend"] = checked["backend"].clone();
+        input["layers"] = checked["layers"].clone();
+        Ok((runtime, input))
     })
     .await
-    .map_err(|_| "Ошибка чтения заголовка GGUF")?;
-    let info = info?;
-    let path = first_path(&path);
-    if let (Some(n), Some(max)) = (input["layers"].as_u64(), info.layers) {
-        if n > max + 1 && requested != "cpu" {
-            return Err(format!("В модели всего {} слоёв с выходным слоем", max + 1));
-        }
-    }
+    .map_err(|_| "Ошибка чтения заголовка GGUF")??;
+    let backend = if plan["backend"] == "cpu" {
+        "cpu"
+    } else {
+        "cuda"
+    };
     let id = {
         let mut ctl = lock(&ENGINE);
         if ctl.generation != previous {
             return Err("Загрузка отменена".into());
         }
+        crate::providers::check_idle()?;
         ctl.stop();
+        match launch(&runtime, &path, backend, &plan) {
+            Ok(server) => ctl.server = Some(server),
+            Err(e) => {
+                ctl.fail(e.clone());
+                return Err(e);
+            }
+        }
         ctl.generation
     };
-    let backends: &[&str] = match requested {
-        "cuda" if input["layers"].as_u64() != Some(0) => &["cuda"],
-        "auto" if nvidia && input["layers"].as_u64() != Some(0) => &["cuda", "cpu"],
-        _ => &["cpu"],
-    };
-    let mut failure = String::new();
-    for &backend in backends {
-        {
-            let mut ctl = lock(&ENGINE);
-            if ctl.generation != id {
-                return Err("Загрузка отменена".into());
-            }
-            match launch(&runtime, &path, backend, &input) {
-                Ok(server) => {
-                    if !failure.is_empty() {
-                        lock(&server.log).push(format!("Переход с CUDA на CPU: {failure}"));
-                    }
-                    ctl.error = None;
-                    ctl.server = Some(server);
-                }
-                Err(e) => {
-                    failure = e;
-                    continue;
-                }
-            }
-        }
-        let tracker = tokio::spawn(load_progress(id));
-        let result = ready(id).await;
-        tracker.abort();
-        let mut ctl = lock(&ENGINE);
-        if ctl.generation != id {
-            return Err("Загрузка отменена".into());
-        }
-        match result {
-            Ok(()) => return Ok(ctl.status()),
-            Err(e) => {
-                failure = e;
-                ctl.fail(failure.clone());
-            }
-        }
-    }
+    let tracker = tokio::spawn(load_progress(id));
+    let result = ready(id).await;
+    tracker.abort();
     let mut ctl = lock(&ENGINE);
-    if ctl.generation == id {
-        ctl.fail(failure.clone())
+    if ctl.generation != id {
+        return Err("Загрузка отменена".into());
     }
-    Err(failure)
+    if let Err(e) = result {
+        ctl.fail(e.clone());
+        return Err(e);
+    }
+    Ok(ctl.status())
 }
 
 // Each HTTPS redirect is validated separately. Resolve once and connect only
@@ -1421,6 +1345,7 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
         "engine.status" => Ok(lock(&ENGINE).status()),
         "engine.unload" => {
             let mut ctl = lock(&ENGINE);
+            crate::providers::check_idle()?;
             ctl.stop();
             Ok(ctl.status())
         }
@@ -1440,10 +1365,7 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
                 .await
                 .map_err(|_| "Не удалось найти файлы моделей")?
         }
-        "engine.estimate" => tokio::task::spawn_blocking(move || estimate(&data))
-            .await
-            .map_err(|_| "Не удалось оценить объём памяти")?,
-        "engine.load" => {
+        "engine.load" | "engine.estimate" | "engine.recommend" => {
             let runtime = if cfg!(debug_assertions) {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime")
             } else {
@@ -1452,7 +1374,20 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
                     .map_err(|_| "Не найдена папка ресурсов приложения")?
                     .join("runtime")
             };
-            load(runtime, data).await
+            if op == "engine.load" {
+                return load(runtime, data).await;
+            }
+            let recommend = op == "engine.recommend";
+            tokio::task::spawn_blocking(move || {
+                if recommend {
+                    let info = inspect(&model_path(&data)?)?;
+                    tuning::recommend(&info, &tuning::hardware(&runtime)?)
+                } else {
+                    estimate(&data, &runtime)
+                }
+            })
+            .await
+            .map_err(|_| "Не удалось оценить объём памяти")?
         }
         "engine.download" => {
             if offline {
@@ -1769,7 +1704,7 @@ mod tests {
         let inventory = scan(folder.clone(), json!({})).unwrap();
         let models = inventory["models"].as_array().unwrap();
         assert!(!models.is_empty(), "{inventory}");
-        let mode = std::env::var("BLACK_CORE_TEST_BACKENDS").unwrap_or("cpu,cuda".into());
+        let mode = std::env::var("BLACK_CORE_TEST_BACKENDS").unwrap_or("cpu,mixed,gpu".into());
         let mut previous: Option<String> = None;
         let client = Client::builder()
             .no_proxy()
@@ -1789,10 +1724,10 @@ mod tests {
             for backend in mode.split(',') {
                 let mut opts =
                     json!({"path":model["path"],"context":2048,"threads":6,"backend":backend});
-                if backend == "cuda" {
-                    opts["layers"] = json!(16);
+                if backend == "mixed" || backend == "cuda" {
+                    opts["layers"] = json!(model["totalLayers"].as_u64().unwrap() / 2);
                 }
-                let estimate = estimate(&opts).unwrap();
+                let estimate = estimate(&opts, &runtime).unwrap();
                 eprintln!("{} {backend} оценка {estimate}", model["name"]);
                 let status = load(runtime.clone(), opts)
                     .await
@@ -1808,7 +1743,8 @@ mod tests {
                     status["layers"],
                     status["pid"]
                 );
-                if backend == "cuda" {
+                assert_eq!(status["layers"], estimate["layers"]);
+                if backend != "cpu" {
                     for line in status["log"]
                         .as_array()
                         .unwrap()

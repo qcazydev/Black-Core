@@ -10,8 +10,11 @@ import {
   type Tuning,
   type LocalModel,
   type Run,
+  type RateLimit,
+  type RouterQuota,
   type Hardware,
   cloud,
+  isFreeProvider,
   goTrainingNotice,
   providers,
   unencryptedRemote,
@@ -41,7 +44,10 @@ import {
   type Scan,
 } from "./modelLibrary";
 
-export type Page = "chat" | "library" | "connections" | "monitor" | "settings";
+export type Page =
+  "chat" | "library" | "connections" | "monitor" | "settings" | "free";
+const groqNotice =
+  "Убедитесь, что ваша организация Groq использует тариф Free. На платном тарифе запросы могут стоить денег. Нажимая «ОК», вы подтверждаете тариф Free и отправку данных.";
 type Settings = {
   provider: Provider;
   configs: Configs;
@@ -126,7 +132,17 @@ export function useStudio() {
   const [notice, setNotice] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [offline, setOffline] = useState(true);
-  const [nvidiaKey, setNvidiaKey] = useState<boolean | null>(null);
+  const [checkedKey, setCheckedKey] = useState<{
+    provider: Provider;
+    hasKey: boolean;
+  }>();
+  const [groqLimits, setGroqLimits] = useState<
+    Record<string, { at: number; limit: RateLimit }>
+  >({});
+  const [routerQuota, setRouterQuota] = useState<
+    RouterQuota & { at: number }
+  >();
+  const quotaVersion = useRef(0);
   const [s, setS] = useState(initial);
   const [engine, setEngine] = useState<EngineStatus>(idle);
   const [folders, setFolders] = useState<LibraryFolders>({
@@ -236,6 +252,43 @@ export function useStudio() {
     setProjects((prev) => ({ ...prev, [p.id]: p }));
     save("project", p.id, p);
   };
+  const removeProject = async (p: Project) => {
+    if (
+      working.current ||
+      !confirm(
+        `Удалить «${p.name}» из Black Core?\n\nПапка и файлы останутся на диске. Все чаты сохранятся в общей истории.`,
+      )
+    )
+      return;
+    for (const chat of Object.values(chatMap.current)) {
+      if (chat.project === p.id && timers.current.has(chat.id)) update(chat);
+    }
+    const removal = queue.current.then(() =>
+      rpc<void>("db.remove", { kind: "project", id: p.id }),
+    );
+    queue.current = removal.catch(warn);
+    try {
+      await removal;
+    } catch {
+      return;
+    }
+    const next = { ...chatMap.current };
+    for (const chat of Object.values(next)) {
+      if (chat.project === p.id)
+        next[chat.id] = { ...chat, project: undefined };
+    }
+    chatMap.current = next;
+    setChats(next);
+    setProjects((prev) => {
+      const remaining = { ...prev };
+      delete remaining[p.id];
+      return remaining;
+    });
+    if (current?.project === p.id) {
+      patch({ panel: false });
+      setMode("chat");
+    }
+  };
   const pickProject = async () => {
     try {
       const root = await rpc<string>("pick", { kind: "project" });
@@ -278,6 +331,29 @@ export function useStudio() {
     });
   };
   const select = (provider: Provider) => patch({ provider });
+  const refreshRouterQuota = async () => {
+    const version = ++quotaVersion.current;
+    setRouterQuota(undefined);
+    const result = await rpc<RouterQuota>("ai.usage", {
+      provider: "openrouter",
+    });
+    if (version === quotaVersion.current)
+      setRouterQuota({ ...result, at: Date.now() });
+  };
+  const keyChanged = (provider: Provider) => {
+    setCheckedKey(undefined);
+    if (provider === "openrouter") {
+      quotaVersion.current++;
+      setRouterQuota(undefined);
+    }
+    if (provider === "groq") {
+      // The authorized catalog and response headers belong to the previous account.
+      mapVersions.current.groq = (mapVersions.current.groq || 0) + 1;
+      setModels((prev) => ({ ...prev, groq: undefined }));
+      setGroqLimits({});
+    }
+    setConnections((prev) => ({ ...prev, [provider]: undefined }));
+  };
   const discover = async (cfg: Config) => {
     const p = cfg.provider;
     const version = (mapVersions.current[p] || 0) + 1;
@@ -294,7 +370,7 @@ export function useStudio() {
           ...old,
           [p]: !result.models.length
             ? "Нет моделей"
-            : p === "nvidia"
+            : p === "nvidia" || p === "openrouter"
               ? "Каталог загружен"
               : "Подключено",
         }));
@@ -459,6 +535,33 @@ export function useStudio() {
       const db = await rpc("db.read");
       const prefs = { ...initial, ...db.settings.main };
       prefs.configs = { ...initialConfigs, ...prefs.configs };
+      // Resolve legacy "auto"/"cuda" only for saved models. Preserve manual layer counts.
+      const legacy = Object.entries(
+        prefs.profiles as Record<string, Tuning>,
+      ).filter(([, v]) => ["auto", "cuda"].includes(v.backend));
+      for (const [path, saved] of legacy) {
+        const total = (prefs.local as LocalModel[]).find(
+          (m) => m.path === path,
+        )?.totalLayers;
+        const layers = saved.layers;
+        const resolved =
+          layers == null || !total
+            ? await rpc<Pick<Tuning, "backend" | "layers">>("engine.estimate", {
+                path,
+                ...saved,
+              }).catch(() => undefined)
+            : {
+                backend:
+                  layers === 0 ? "cpu" : layers >= total ? "gpu" : "mixed",
+                layers,
+              };
+        if (resolved)
+          prefs.profiles[path] = {
+            ...saved,
+            backend: resolved.backend,
+            layers: resolved.layers,
+          };
+      }
       const c: Record<string, Conversation> = {};
       for (const row of Object.values(db.chat) as Conversation[])
         c[row.id] = recovery(row);
@@ -476,7 +579,7 @@ export function useStudio() {
       settings.current = prefs;
       setS(prefs);
       folderList.current = linked(db.settings.modelFolders?.dirs || [], "");
-      if (!db.settings.main) save("settings", "main", prefs);
+      if (!db.settings.main || legacy.length) save("settings", "main", prefs);
       setLoaded(true);
       const saved = await rpc<Hardware[]>("db.samples", { limit: 300 });
       setSamples((prev) => [...saved, ...prev].slice(-300));
@@ -576,32 +679,40 @@ export function useStudio() {
     }
   };
   const record = (r: Run) => {
+    if (r.provider === "groq" && r.stats?.rateLimit) {
+      const limit = r.stats.rateLimit;
+      const at = Date.now();
+      setGroqLimits((prev) => ({ ...prev, [r.model]: { at, limit } }));
+    }
     setRuns((old) => [r, ...old]);
     save("run", r.id, r);
   };
   const current = chats[s.current || ""] as Conversation | undefined;
   const project = current?.project ? projects[current.project] : undefined;
   const cfg = s.configs[s.provider];
+  const checkKey = s.provider === "nvidia" || isFreeProvider(s.provider);
+  const cloudKey =
+    checkedKey?.provider === s.provider ? checkedKey.hasKey : null;
   useEffect(() => {
-    if (s.provider !== "nvidia" || page !== "chat") {
-      setNvidiaKey(null);
+    if (!checkKey || page !== "chat") {
+      setCheckedKey(undefined);
       return;
     }
     let active = true;
-    rpc<{ hasKey: boolean }>("ai.key", { provider: "nvidia" })
+    rpc<{ hasKey: boolean }>("ai.key", { provider: s.provider })
       .then(({ hasKey }) => {
-        if (active) setNvidiaKey(hasKey);
+        if (active) setCheckedKey({ provider: s.provider, hasKey });
       })
       .catch((e) => {
         if (active) {
-          setNvidiaKey(false);
+          setCheckedKey({ provider: s.provider, hasKey: false });
           warn(e);
         }
       });
     return () => {
       active = false;
     };
-  }, [s.provider, page]);
+  }, [s.provider, page, checkKey]);
   const info = (cfg: Config) =>
     models[cfg.provider]?.find((m) => m.id === cfg.model);
   const supported = (cfg: Config) =>
@@ -634,12 +745,14 @@ export function useStudio() {
       warn("Облако отключено в автономном режиме.");
       return;
     }
-    if (cfg.provider === "nvidia" && !nvidiaKey) {
-      if (nvidiaKey === false) setPage("connections");
+    if (checkKey && !cloudKey) {
+      if (cloudKey === false) setPage("connections");
       warn(
-        nvidiaKey == null
-          ? "Проверяем наличие ключа NVIDIA в Windows."
-          : "Сохраните ключ NVIDIA API. Черновик останется в чате.",
+        cloudKey == null
+          ? "Проверяем наличие ключа в Windows."
+          : "Сохраните ключ " +
+              providers[cfg.provider] +
+              ". Черновик останется в чате.",
       );
       return;
     }
@@ -682,7 +795,11 @@ export function useStudio() {
         cfg.provider === "opencode" && goTrainingNotice(info(cfg)),
         cfg.provider === "opencode"
           ? "OpenCode Go предназначен для разработки. При исчерпании квоты возможно списание с баланса."
-          : "Запрос может быть платным.",
+          : cfg.provider === "groq"
+            ? groqNotice
+            : cfg.provider === "openrouter"
+              ? "OpenRouter передаст запрос стороннему провайдеру. Используются только бесплатные модели."
+              : "Запрос может быть платным.",
       ];
       if (!confirm(notices.filter(Boolean).join("\n\n"))) return;
     }
@@ -744,6 +861,7 @@ export function useStudio() {
       if (interrupted.current) throw Error("Генерация остановлена");
       const r = await rpc("ai.chat", {
         ...prepare(cfg),
+        ...(cfg.provider === "groq" ? { groqFreeConfirmed: true } : {}),
         ...(action === "direct" ? { reasoning: "off" } : {}),
         ...(previous ? { continueFinalMessage: true } : {}),
         id,
@@ -805,6 +923,8 @@ export function useStudio() {
       throw Error(
         "Go предназначен для работы с кодом. Синтетические тесты Go отключены.",
       );
+    if (items.some((c) => c.provider === "groq") && !confirm(groqNotice))
+      return;
     const insecure = [
       ...new Set(items.filter(unencryptedRemote).map((c) => c.baseUrl)),
     ];
@@ -834,6 +954,7 @@ export function useStudio() {
           at = Date.now();
         const r = await rpc("ai.chat", {
           ...prepare(c),
+          ...(c.provider === "groq" ? { groqFreeConfirmed: true } : {}),
           id,
           session: id,
           messages: [{ role: "user", content: prompt }],
@@ -859,7 +980,11 @@ export function useStudio() {
     patch,
     loaded,
     offline,
-    nvidiaKey,
+    cloudKey,
+    keyChanged,
+    routerQuota,
+    refreshRouterQuota,
+    groqLimits,
     network,
     cfg,
     canEdit,
@@ -893,6 +1018,7 @@ export function useStudio() {
     focusChat,
     removeChat,
     projectChange,
+    removeProject,
     pickProject,
     update,
     draft,

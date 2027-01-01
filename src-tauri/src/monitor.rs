@@ -224,8 +224,32 @@ impl Nv {
 static NVIDIA: LazyLock<Option<Nv>> = LazyLock::new(Nv::init);
 static PERF: LazyLock<Mutex<Pdh>> = LazyLock::new(|| Mutex::new(Pdh::new()));
 static CPU: LazyLock<Option<String>> = LazyLock::new(cpu_name);
-pub fn gpu_memory() -> Option<(u64, u64)> {
-    NVIDIA.as_ref()?.memory().map(|m| (m.free, m.total))
+pub fn processor_name() -> Option<String> {
+    CPU.clone()
+}
+
+pub fn accelerator() -> Value {
+    let mut data = json!({});
+    if let Some(nv) = &*NVIDIA {
+        nv.read(&mut data);
+    }
+    data
+}
+pub fn working_set(pid: u32) -> Option<u64> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let ok = K32GetProcessMemoryInfo(
+            handle,
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        );
+        CloseHandle(handle);
+        (ok != 0).then_some(counters.WorkingSetSize as u64)
+    }
 }
 fn processes() -> Option<Vec<Value>> {
     unsafe {
@@ -252,19 +276,7 @@ fn processes() -> Option<Vec<Value>> {
                     | "llama-cli.exe"
                     | "lms.exe"
             ) {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.th32ProcessID);
-                let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-                let ram = if !h.is_null() {
-                    let read = K32GetProcessMemoryInfo(
-                        h,
-                        &mut m,
-                        size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                    );
-                    CloseHandle(h);
-                    (read != 0).then_some(m.WorkingSetSize)
-                } else {
-                    None
-                };
+                let ram = working_set(p.th32ProcessID);
                 list.push(json!({"name":name,"pid":p.th32ProcessID,"ram":ram}));
             }
             ok = Process32NextW(snap, &mut p);

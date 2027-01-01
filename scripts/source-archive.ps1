@@ -5,7 +5,7 @@ $root=Split-Path -Parent $PSScriptRoot
 Set-Location $root
 $files=@('.gitignore','index.html','package.json','pnpm-lock.yaml','README.md','tsconfig.json',
     'src-tauri/build.rs','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/tauri.conf.json',
-    'installer/BlackCore.nsi')
+    'installer/BlackCore.nsi','installer/WorkFolders.nsh')
 $folders=@('docs','public','src','src-tauri/capabilities','src-tauri/icons','src-tauri/src','scripts','tests','runtime/licenses')
 $dst=Join-Path $root 'installer\BlackCore-Source.zip'
 $archivePath=Join-Path $root '.local\package\source.zip'

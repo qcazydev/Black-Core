@@ -2,6 +2,7 @@
 //! generation events, token counts, and proposed changes. Nothing in this module executes tools.
 mod credentials;
 mod discovery;
+mod free;
 mod requests;
 mod stats;
 mod stream;
@@ -29,6 +30,26 @@ fn running() -> std::sync::MutexGuard<'static, Running> {
     RUNNING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static LOCAL_GENERATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct LocalGeneration;
+impl LocalGeneration {
+    fn enter() -> Self {
+        LOCAL_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for LocalGeneration {
+    fn drop(&mut self) {
+        LOCAL_GENERATIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+pub fn check_idle() -> Result<(), String> {
+    if LOCAL_GENERATIONS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return Err("Дождитесь окончания генерации или остановите её перед сменой модели.".into());
+    }
+    Ok(())
 }
 
 pub fn cancel_all() {
@@ -73,6 +94,8 @@ fn endpoint(provider: &str, user_url: &str) -> Result<(String, bool), String> {
         "gemini" => "https://generativelanguage.googleapis.com/v1beta",
         "nvidia" => "https://integrate.api.nvidia.com/v1",
         "opencode" => "https://opencode.ai/inference/go",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "groq" => "https://api.groq.com/openai/v1",
         _ => return Err("Неизвестный провайдер.".into()),
     };
     let manual = matches!(provider, "builtin" | "compatible" | "lmstudio" | "ollama");
@@ -121,6 +144,18 @@ struct Server {
     client: Client,
 }
 
+fn check_key(provider: &str, op: &str, key: &str) -> Result<(), String> {
+    let required = match provider {
+        "openai" | "anthropic" | "gemini" | "groq" => true,
+        "opencode" | "nvidia" | "openrouter" => op != "ai.models",
+        _ => false,
+    };
+    if key.is_empty() && required {
+        return Err("Сначала сохраните ключ API в настройках подключения.".into());
+    }
+    Ok(())
+}
+
 impl Server {
     fn new(data: &Value, offline: bool, op: &str) -> Result<Self, String> {
         let provider = field(data, "provider");
@@ -136,24 +171,18 @@ impl Server {
         if remote && op == "ai.chat" && data["cloudConfirmed"] != true {
             return Err("Подтвердите отправку диалога и вложений на удалённый сервер.".into());
         }
-        let public_catalog = matches!(provider, "opencode" | "nvidia") && op == "ai.models";
-        let key = if provider == "nvidia" && public_catalog {
-            // NVIDIA publishes its catalog anonymously. Never send a key just to browse.
+        if provider == "groq" && op == "ai.chat" && data["groqFreeConfirmed"] != true {
+            return Err("Подтвердите, что организация Groq использует тариф Free. На платном тарифе возможны списания.".into());
+        }
+        let key = if matches!(provider, "nvidia" | "openrouter") && op == "ai.models" {
+            // These catalogs are public. Never send a key just to browse.
             String::new()
         } else if provider == "builtin" {
             internal_key
         } else {
             credentials::read(provider, &base)?.unwrap_or_default()
         };
-        if !public_catalog
-            && key.is_empty()
-            && matches!(
-                provider,
-                "openai" | "anthropic" | "gemini" | "opencode" | "nvidia"
-            )
-        {
-            return Err("Сначала сохраните ключ API в настройках подключения.".into());
-        }
+        check_key(provider, op, &key)?;
         if remote && base.starts_with("http:") && !key.is_empty() {
             return Err("Для отправки ключа удалённому серверу требуется HTTPS.".into());
         }
@@ -259,8 +288,16 @@ impl Server {
         let response = request.send().await.map_err(network_error)?;
         let code = response.status();
         if !code.is_success() {
+            let retry = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
             let error = bounded_json(response, 64 * 1024).await.unwrap_or_default();
-            return Err(self.error(code.as_u16(), &error));
+            let mut message = self.error(code.as_u16(), &error);
+            if let (429, Some(seconds)) = (code.as_u16(), retry) {
+                message.push_str(&format!(". Повторите запрос через {seconds} с."));
+            }
+            return Err(message);
         }
         Ok(response)
     }
@@ -345,6 +382,7 @@ pub async fn call(app: &AppHandle, op: &str, data: Value, offline: bool) -> Json
     let (_job, mut stop) = Job::start(job_id)?;
     // Close the race between the initial network gate and registering this job.
     // A later mode switch will signal the registered receiver through cancel_all().
+    let _local = (op == "ai.chat" && data["provider"] == "builtin").then(LocalGeneration::enter);
     let server = Server::new(&data, offline || crate::app::is_offline(), op)?;
     if op == "ai.chat" {
         let emit = |delta: Value| {

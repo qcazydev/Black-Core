@@ -135,27 +135,34 @@ fn stop_tasks() {
     workspace::stop_all();
 }
 
-// Open only this fixed public page. The WebView cannot supply a URL or parameters.
-fn nvidia_keys() -> Result<Value, String> {
+// The WebView can only select a predefined page, never a URL or parameters.
+fn provider_page(op: &str) -> Result<Value, String> {
     use std::ptr::null;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     if is_offline() {
         return Err("Сначала выключите офлайн-режим.".into());
     }
-    let url = windows_sys::core::w!("https://build.nvidia.com/settings/api-keys");
-    // SAFETY: URL and verb are static, null-terminated UTF-16 literals.
+    let url = match op {
+        "nvidia.keys" => "https://build.nvidia.com/settings/api-keys",
+        "openrouter.keys" => "https://openrouter.ai/settings/keys",
+        "groq.keys" => "https://console.groq.com/keys",
+        "groq.limits" => "https://console.groq.com/settings/limits",
+        _ => return Err("Неизвестная страница провайдера.".into()),
+    };
+    let wide: Vec<_> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: Both strings are null-terminated and valid for this call.
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             windows_sys::core::w!("open"),
-            url,
+            wide.as_ptr(),
             null(),
             null(),
             SW_SHOWNORMAL,
         )
     };
     if result as isize <= 32 {
-        return Err("Откройте https://build.nvidia.com/settings/api-keys в браузере.".into());
+        return Err(format!("Откройте {url} в браузере."));
     }
     Ok(Value::Null)
 }
@@ -200,7 +207,7 @@ async fn rpc(app: AppHandle, op: String, data: Value) -> Result<Value, String> {
                 db.sample(&sample)?;
                 Ok(sample)
             }
-            "nvidia.keys" => nvidia_keys(),
+            "nvidia.keys" | "openrouter.keys" | "groq.keys" | "groq.limits" => provider_page(&op),
             "pick" => pick(&app, data["kind"].as_str().unwrap_or_default()),
             "export" => save_file(data),
             _ if op.starts_with("db.") => db.call(&op, &data),

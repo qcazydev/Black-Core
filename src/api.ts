@@ -9,11 +9,17 @@ export const providers = {
   compatible: "OpenAI-совместимый",
   opencode: "OpenCode Go",
   nvidia: "NVIDIA API",
+  openrouter: "OpenRouter",
+  groq: "Groq",
   openai: "OpenAI",
   anthropic: "Anthropic",
   gemini: "Google Gemini",
 };
 export type Provider = keyof typeof providers;
+export const freeProviders = ["openrouter", "groq"] as const;
+export type FreeProvider = (typeof freeProviders)[number];
+export const isFreeProvider = (p: Provider): p is FreeProvider =>
+  p === "openrouter" || p === "groq";
 export type Model = {
   id: string;
   name: string;
@@ -108,7 +114,15 @@ export type Hardware = {
   disk?: number;
   processes?: { pid: number; name: string; ram: number | null }[];
 };
+export type RouterQuota = { limit: number | null; remaining: number | null };
+export type RateLimit = {
+  requestsLimit: number | null;
+  requestsRemaining: number | null;
+  tokensLimit: number | null;
+  tokensRemaining: number | null;
+};
 export type Stats = {
+  rateLimit?: RateLimit;
   inputTokens?: number;
   outputTokens?: number;
   ttftMs?: number;
@@ -157,6 +171,8 @@ export type EngineStatus = {
   context: number | null;
   loadMs: number | null;
   layers: number | null;
+  profile?: Tuning;
+  gpuBuffers?: number;
   progress: number | null;
 };
 export type LocalModel = {
@@ -170,7 +186,7 @@ export type LocalModel = {
   totalLayers?: number | null;
 };
 export type Tuning = {
-  backend: "auto" | "cpu" | "cuda";
+  backend: "cpu" | "mixed" | "gpu";
   threads?: number;
   layers?: number;
   context: number;

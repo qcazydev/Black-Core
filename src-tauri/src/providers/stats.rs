@@ -15,6 +15,7 @@ pub(super) struct Stats {
     allowance: Option<f64>,
     list_price: Option<f64>,
     source: Option<String>,
+    rate_limit: Option<Value>,
 }
 
 impl Default for Stats {
@@ -32,11 +33,23 @@ impl Default for Stats {
             allowance: None,
             list_price: None,
             source: None,
+            rate_limit: None,
         }
     }
 }
 
 impl Stats {
+    pub fn groq_limits(&mut self, headers: &reqwest::header::HeaderMap) {
+        let count = |key: &str| headers.get(key)?.to_str().ok()?.parse::<u64>().ok();
+        // Groq reports requests per day and tokens per minute. Zero is meaningful.
+        self.rate_limit = Some(json!({
+            "requestsLimit":count("x-ratelimit-limit-requests"),
+            "requestsRemaining":count("x-ratelimit-remaining-requests"),
+            "tokensLimit":count("x-ratelimit-limit-tokens"),
+            "tokensRemaining":count("x-ratelimit-remaining-tokens"),
+        }));
+    }
+
     pub fn first_token(&mut self) {
         self.first
             .get_or_insert_with(|| self.start.elapsed().as_secs_f64() * 1000.);
@@ -80,10 +93,14 @@ impl Stats {
             }
             return;
         }
-        let u = chunk
-            .pointer("/response/usage")
-            .or_else(|| chunk.pointer("/message/usage"))
-            .unwrap_or(&chunk["usage"]);
+        let u = if provider == "groq" {
+            chunk.pointer("/x_groq/usage").filter(|u| u.is_object())
+        } else {
+            chunk
+                .pointer("/response/usage")
+                .or_else(|| chunk.pointer("/message/usage"))
+        }
+        .unwrap_or(&chunk["usage"]);
         if !u.is_object() {
             return;
         }
@@ -126,14 +143,18 @@ impl Stats {
             let output_price = request["outputPrice"].as_f64().filter(|n| *n >= 0.)?;
             Some((self.input? as f64 * input_price + self.output? as f64 * output_price) / 1e6)
         });
-        json!({
+        let mut stats = json!({
             "inputTokens":self.input, "outputTokens":self.output, "reasoningTokens":self.reasoning,
             "ttftMs":self.first, "durationMs":ms, "tps":tps, "promptTps":self.prompt_tps,
             "tpsEstimated":tps.is_some() && self.tps.is_none(),
             "cost":cost, "costEstimated":cost.is_some() && (self.charge.is_none() || self.estimated),
             "allowance":self.allowance,"billingSource":self.source,"listCost":self.list_price,
             "context":request["context"].as_u64().filter(|n| *n>0)
-        })
+        });
+        if let Some(limits) = self.rate_limit {
+            stats["rateLimit"] = limits;
+        }
+        stats
     }
 }
 
