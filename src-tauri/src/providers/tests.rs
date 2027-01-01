@@ -7,6 +7,7 @@ fn server(base: String, provider: &str, key: String) -> Server {
     crate::tls_init();
     Server {
         provider: provider.into(),
+        local_context: None,
         base,
         remote: false,
         key,

@@ -257,6 +257,65 @@ pub(super) fn hardware(runtime: &Path) -> Result<Hardware> {
     Ok(hw)
 }
 
+// Hybrid GGUFs keep a fixed recurrent state on some layers instead of
+// allocating keys and values for every token on every layer. Count from
+// the GPU end. If metadata is incomplete retain the dense estimate.
+#[derive(Clone)]
+pub(super) struct Hybrid {
+    recurrent_suffix: Vec<u64>,
+    state: u64,
+    index: u64,
+}
+impl Hybrid {
+    pub(super) fn from_metadata(
+        flags: &[u64],
+        value: impl Fn(&str) -> Option<u64>,
+    ) -> Option<Self> {
+        if !flags.contains(&0) || !flags.contains(&1) {
+            return None;
+        }
+        let inner = value("ssm.inner_size")?;
+        let width = value("ssm.state_size")?;
+        let groups = value("ssm.group_count")?;
+        let rank = value("ssm.time_step_rank")?;
+        let conv = value("ssm.conv_kernel")?.checked_sub(1)?;
+        let channels = width
+            .checked_mul(2)?
+            .checked_mul(groups)?
+            .checked_add(inner)?;
+        let state = width
+            .checked_mul(width)?
+            .checked_mul(rank)?
+            .checked_add(channels.checked_mul(conv)?)?
+            .checked_mul(4)?;
+        let index = match (
+            value("attention.indexer.key_length"),
+            value("attention.indexer.head_count"),
+        ) {
+            (Some(d), Some(n)) => d.checked_mul(n)?.checked_mul(2)?,
+            (None, None) => 0,
+            _ => return None,
+        };
+        let mut recurrent_suffix = vec![0];
+        let mut count = 0;
+        for flag in flags.iter().rev() {
+            count += flag;
+            recurrent_suffix.push(count);
+        }
+        Some(Self {
+            recurrent_suffix,
+            state,
+            index,
+        })
+    }
+    fn bytes(&self, n: u64, per_layer: u64, tokens: u64) -> u64 {
+        let fixed = self.recurrent_suffix[n as usize];
+        let attention = (n - fixed)
+            .saturating_mul(per_layer.saturating_add(self.index))
+            .saturating_mul(tokens);
+        attention.saturating_add(fixed.saturating_mul(self.state))
+    }
+}
 struct Layout {
     // Suffix sums exclude the output tensor until ALL layers are requested.
     weights: Vec<u64>,
@@ -305,12 +364,18 @@ impl Layout {
         }
     }
     fn memory(&self, info: &Info, ctx: u64, layers: u64) -> (u64, u64, u64) {
-        let kv = info
-            .kv_bytes
-            .unwrap_or(256 * 1024)
-            .saturating_mul(ctx.next_multiple_of(256));
+        let tokens = ctx.next_multiple_of(256);
         let blocks = info.layers.unwrap_or(1);
-        let gpu_kv = kv / blocks * layers.min(blocks);
+        let (kv, gpu_kv) = match (&info.hybrid, info.kv_bytes) {
+            (Some(cache), Some(bytes)) => {
+                let amount = |n| cache.bytes(n, bytes / blocks, tokens);
+                (amount(blocks), amount(layers.min(blocks)))
+            }
+            _ => {
+                let kv = info.kv_bytes.unwrap_or(256 * 1024).saturating_mul(tokens);
+                (kv, kv / blocks * layers.min(blocks))
+            }
+        };
         let weights = self.weights[layers as usize].min(info.size);
         let shared = if layers > blocks { self.shared } else { 0 };
         let work = 384 * MIB + (ctx / 1024).min(128) * 4 * MIB;
@@ -375,6 +440,14 @@ fn mode(n: u64, blocks: u64) -> &'static str {
     }
 }
 
+// The confirmation belongs to this single load, never to the saved profile.
+// Re-check the context and device constraints after every UI estimate.
+pub(super) fn approved(checked: &Value, input: &Value) -> bool {
+    checked["blocked"] == false
+        || (checked["canOverride"] == true
+            && input["confirmedContext"].as_u64() == Some(context(input)))
+}
+
 pub(super) fn assess(info: &Info, hw: &Hardware, input: &Value) -> Json {
     let layout = Layout::new(info);
     let ctx = context(input);
@@ -400,23 +473,27 @@ pub(super) fn assess(info: &Info, hw: &Hardware, input: &Value) -> Json {
     }
     let (ram, vram, kv) = layout.memory(info, ctx, layers);
     let mut warnings = Vec::new();
-    let mut blocked = false;
-    if input["context"].is_number() && input["context"].as_u64() != Some(ctx)
-        || info.context.is_some_and(|max| ctx > max)
-    {
-        blocked = true;
-        warnings.push("Уменьшите контекст до допустимого для модели значения.".into());
+    let mut invalid = false;
+    let mut risk = false;
+    if !input["context"].is_null() && input["context"].as_u64() != Some(ctx) {
+        invalid = true;
+        warnings.push(format!(
+            "Укажите целое число токенов от 1 до {MAX_CONTEXT}."
+        ));
+    } else if let Some(max) = info.context.filter(|&max| ctx > max) {
+        risk = true;
+        warnings.push(format!("В GGUF заявлено {max} токенов. Расширение окна сверх этого размера экспериментальное. Качество ответа может снизиться или модель может не запуститься. Файл модели останется без изменений."));
     }
     if input["threads"].is_number()
         && !input["threads"]
             .as_u64()
             .is_some_and(|n| (1..=256).contains(&n))
     {
-        blocked = true;
+        invalid = true;
         warnings.push("Выберите от 1 до 256 потоков CPU.".into());
     }
     if layers > 0 && (!hw.cuda || blocks == 0) {
-        blocked = true;
+        invalid = true;
         warnings.push(
             if blocks == 0 {
                 "GGUF не сообщает число слоёв. Выберите CPU."
@@ -426,8 +503,9 @@ pub(super) fn assess(info: &Info, hw: &Hardware, input: &Value) -> Json {
             .into(),
         );
     } else if vram > hw.vram_budget() || (layers > blocks && info.size > hw.vram_budget()) {
-        blocked = true;
+        risk = true;
         if layers > blocks && info.size > hw.total_vram.unwrap_or_default() {
+            invalid = true;
             let gib = |bytes: u64| format!("{:.2}", bytes as f64 / GIB as f64).replace('.', ",");
             warnings.push(format!(
                 "Веса GGUF занимают {} ГиБ. На GPU всего {} ГиБ. Модель целиком не поместится.",
@@ -448,7 +526,7 @@ pub(super) fn assess(info: &Info, hw: &Hardware, input: &Value) -> Json {
     }
     let full_ram = ram.saturating_add(layout.pageable(info));
     if ram > hw.ram_budget() || full_ram > hw.total_ram.saturating_sub(hw.ram_reserve()) {
-        blocked = true;
+        risk = true;
         warnings.push("Не хватает доступной RAM с учётом системного запаса. Освободите память, уменьшите контекст или выберите более лёгкую квантованную модель.".into());
     }
     if info.kv_bytes.is_none() {
@@ -458,8 +536,8 @@ pub(super) fn assess(info: &Info, hw: &Hardware, input: &Value) -> Json {
     let fields = json!({
         "ram":ram,"fullRam":full_ram,"vram":vram,"kv":kv,"layers":layers,"backend":mode(layers,blocks),
         "totalLayers":info.layers.map(|b|b+1),"contextMax":info.context,"arch":info.arch,
-        "quant":quantization(info.file_type),"size":info.size,"detailed":layout.detailed,
-        "mixedLayers":default_mixed,"maxGpu":max_gpu,"blocked":blocked,
+        "quant":quantization(info.file_type),"size":info.size,"detailed":layout.detailed,"hybrid":info.hybrid.is_some(),
+        "mixedLayers":default_mixed,"maxGpu":max_gpu,"blocked":invalid || risk, "canOverride":risk && !invalid,
         "ramReserve":hw.ram_reserve(),"vramReserve":hw.vram_reserve(),
         "warning":(!warnings.is_empty()).then(||warnings.join(" "))
     });
@@ -468,37 +546,59 @@ pub(super) fn assess(info: &Info, hw: &Hardware, input: &Value) -> Json {
     }
     Ok(result)
 }
-pub(super) fn recommend(info: &Info, hw: &Hardware) -> Json {
+pub(super) fn recommend(info: &Info, hw: &Hardware, requested: Option<u64>) -> Json {
     let layout = Layout::new(info);
-    let max_context = info.context.unwrap_or(4096).min(8192);
-    let mut ctx = max_context;
-    loop {
+    let limit = info.context.unwrap_or(MAX_CONTEXT).min(MAX_CONTEXT);
+    let target = requested.unwrap_or_else(|| if info.context.is_some() { 8192 } else { 4096 });
+    let max_context = target.min(limit);
+    // A larger context can require moving GPU layers back to RAM. Recalculate
+    // both pools for each candidate, then verify the exact profile at load.
+    let fit = |ctx: u64| {
         let n = hw.max_gpu(info, &layout, ctx);
         let (ram, vram, kv) = layout.memory(info, ctx, n);
         let full_ram = ram.saturating_add(layout.pageable(info));
-        if ram <= hw.ram_budget()
-            && full_ram <= hw.total_ram.saturating_sub(hw.ram_reserve())
-            && ctx >= 128
-        {
-            let backend = mode(n, info.layers.unwrap_or_default());
-            let cores = hw.cores.unwrap_or(hw.logical).min(hw.logical).clamp(1, 256);
-            let threads = if cores == hw.logical && cores >= 4 {
-                cores - 1
+        (ctx > 0
+            && ram <= hw.ram_budget()
+            && full_ram <= hw.total_ram.saturating_sub(hw.ram_reserve()))
+        .then_some((n, ram, vram, kv, full_ram))
+    };
+    let target_layers = hw.max_gpu(info, &layout, max_context);
+    let (target_ram, _, _) = layout.memory(info, max_context, target_layers);
+    let budget = hw.ram_budget().min(
+        hw.total_ram
+            .saturating_sub(hw.ram_reserve())
+            .saturating_sub(layout.pageable(info)),
+    );
+    let shortfall = target_ram.saturating_sub(budget);
+    let mut ctx = max_context;
+    if fit(ctx).is_none() {
+        let (mut lo, mut hi) = (0, max_context.div_ceil(256));
+        while hi > lo + 1 {
+            let mid = (lo + hi) / 2;
+            if fit(mid * 256).is_some() {
+                lo = mid
             } else {
-                cores
-            };
-            return Ok(
-                json!({"profile":{"backend":backend,"layers":n,"context":ctx,"threads":threads},
-                "ram":ram,"fullRam":full_ram,"vram":vram,"kv":kv,"reduced":ctx<max_context,"hardware":hw}),
-            );
+                hi = mid
+            }
         }
-        if ctx <= 512 {
-            break;
-        }
-        ctx = (ctx / 2).max(512);
+        ctx = lo * 256;
     }
+    let Some((n, ram, vram, kv, full_ram)) = fit(ctx) else {
+        return Ok(
+            json!({"hardware":hw,"requested":target,"modelLimit":limit,"ramShortfall":shortfall,"warning":"Даже при коротком контексте свободной памяти с запасом недостаточно. Закройте лишние приложения или выберите более лёгкую квантованную модель."}),
+        );
+    };
+    let backend = mode(n, info.layers.unwrap_or_default());
+    let cores = hw.cores.unwrap_or(hw.logical).min(hw.logical).clamp(1, 256);
+    let threads = if cores == hw.logical && cores >= 4 {
+        cores - 1
+    } else {
+        cores
+    };
     Ok(
-        json!({"hardware":hw,"warning":"Даже при коротком контексте свободной памяти с запасом недостаточно. Закройте лишние приложения или выберите более лёгкую квантованную модель."}),
+        json!({"profile":{"backend":backend,"layers":n,"context":ctx,"threads":threads},
+        "ram":ram,"fullRam":full_ram,"vram":vram,"kv":kv,"reduced":ctx<target,
+        "requested":target,"modelLimit":limit,"ramShortfall":shortfall,"hardware":hw}),
     )
 }
 
@@ -539,8 +639,15 @@ mod tests {
         eprintln!("GPU {full}");
         assert_eq!(full["blocked"], true);
         assert!(load(runtime.clone(), gpu).await.is_err());
-        let rec = recommend(&info, &hw).unwrap();
-        eprintln!("Recommendation {rec}");
+        let target = std::env::var("BLACK_CORE_TEST_CONTEXT")
+            .ok()
+            .map(|t| t.parse::<u64>().unwrap());
+        if let Some(target) = target {
+            let check = assess(&info, &hw, &json!({"backend":"auto","context":target})).unwrap();
+            eprintln!("Check {check}");
+        }
+        let rec = recommend(&info, &hw, target).unwrap();
+        eprintln!("Requested {target:?} {rec}");
         let mixed = assess(&info, &hw, &json!({"backend":"mixed","context":512})).unwrap();
         eprintln!("Mixed {mixed}");
         if std::env::var("BLACK_CORE_TEST_LOAD").as_deref() == Ok("1") {
@@ -560,7 +667,7 @@ mod tests {
                     "Real GPU layers {} load ms {} allocated GPU buffers {} bytes",
                     status["layers"], status["loadMs"], status["gpuBuffers"]
                 );
-                let (url, key) = connection().unwrap();
+                let (url, key, _) = connection().unwrap();
                 crate::providers::live_local(url, key, name(&path)).await;
                 eprintln!(
                     "Loaded {}",
@@ -574,10 +681,92 @@ mod tests {
     }
 
     #[test]
+    fn manual_context_requires_matching_one_time_confirmation() {
+        let mut info = model();
+        info.context = Some(8192);
+        let hw = pc();
+        for n in [8193_u64, 100000, 250001, 1500000, MAX_CONTEXT] {
+            let mut input = json!({"backend":"cpu","context":n});
+            let checked = assess(&info, &hw, &input).unwrap();
+            assert_eq!(context(&input), n);
+            assert_eq!(checked["canOverride"], true);
+            assert!(!approved(&checked, &input));
+            input["confirmedContext"] = (n - 1).into();
+            assert!(!approved(&checked, &input));
+            input["confirmedContext"] = n.into();
+            assert!(approved(&checked, &input));
+            input["threads"] = 0.into();
+            assert!(!approved(&assess(&info, &hw, &input).unwrap(), &input));
+        }
+        for n in [0_u64, MAX_CONTEXT + 1] {
+            let input = json!({"context":n,"confirmedContext":context(&json!({"context":n}))});
+            assert!(!approved(&assess(&info, &hw, &input).unwrap(), &input));
+        }
+        let mut low = hw;
+        low.free_ram = 128 * MIB;
+        let mut input = json!({"context":8192,"backend":"cpu"});
+        let checked = assess(&info, &low, &input).unwrap();
+        assert!(!approved(&checked, &input));
+        input["confirmedContext"] = 8192.into();
+        assert!(approved(&checked, &input));
+        let input = json!({"context":8192,"backend":"gpu","confirmedContext":8192});
+        low.cuda = false;
+        assert!(!approved(&assess(&info, &low, &input).unwrap(), &input));
+    }
+
+    #[test]
+    fn requested_context_preserved_or_explicitly_reduced() {
+        let mut info = model();
+        info.size = 5 * GIB;
+        let mut hw = pc();
+        let wanted = 100_000;
+        let r = recommend(&info, &hw, Some(wanted)).unwrap();
+        assert_eq!(r["profile"]["context"], wanted);
+        assert_eq!(r["reduced"], false);
+        assert_eq!(assess(&info, &hw, &r["profile"]).unwrap()["blocked"], false);
+        info.context = Some(65536);
+        let r = recommend(&info, &hw, Some(wanted)).unwrap();
+        assert_eq!(r["profile"]["context"], 65536);
+        assert_eq!(r["reduced"], true);
+        hw.cuda = false;
+        hw.free_ram = 9 * GIB;
+        let r = recommend(&info, &hw, Some(wanted)).unwrap();
+        let actual = r["profile"]["context"].as_u64().unwrap();
+        assert!(actual > 8192 && actual < 65536);
+        assert!(r["ramShortfall"].as_u64().unwrap() > 0);
+        hw.free_ram = 512 * MIB;
+        let none = recommend(&info, &hw, Some(wanted)).unwrap();
+        assert!(none["profile"].is_null());
+        assert!(none["ramShortfall"].as_u64().unwrap() > 0);
+        hw.free_ram = 9 * GIB;
+        assert_eq!(assess(&info, &hw, &r["profile"]).unwrap()["blocked"], false);
+        assert_eq!(
+            assess(&info, &hw, &json!({"backend":"cpu","context":actual+256})).unwrap()["blocked"],
+            true
+        );
+    }
+    #[test]
+    fn hybrid_splits_fixed_state_from_token_cache() {
+        let h = Hybrid::from_metadata(&[1, 1, 1, 0], |k| match k {
+            "ssm.inner_size" => Some(4096),
+            "ssm.state_size" => Some(128),
+            "ssm.group_count" => Some(16),
+            "ssm.time_step_rank" => Some(32),
+            "ssm.conv_kernel" => Some(4),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(h.bytes(1, 2048, 8192), 2048 * 8192);
+        let state = h.bytes(4, 2048, 8192) - 2048 * 8192;
+        assert!(state > 0);
+        assert_eq!(h.bytes(4, 2048, 100000), state + 2048 * 100000);
+        assert!(Hybrid::from_metadata(&[0, 1], |_| None).is_none());
+    }
+    #[test]
     fn memory_profiles() {
         let info = model();
         let mut hw = pc();
-        let r = recommend(&info, &hw).unwrap();
+        let r = recommend(&info, &hw, None).unwrap();
         assert_eq!(r["profile"]["backend"], "mixed");
         assert_eq!(r["profile"]["threads"], 8);
         assert!(r["profile"]["context"].as_u64().unwrap() <= 8192);
@@ -588,21 +777,30 @@ mod tests {
         assert_eq!(cpu["vram"], 0);
         assert_eq!(cpu["layers"], 0);
         hw.cuda = false;
-        assert_eq!(recommend(&info, &hw).unwrap()["profile"]["backend"], "cpu");
+        assert_eq!(
+            recommend(&info, &hw, None).unwrap()["profile"]["backend"],
+            "cpu"
+        );
         assert!(
             assess(&info, &hw, &json!({"backend":"mixed","layers":1})).unwrap()["blocked"] == true
         );
         hw.total_ram = 12 * GIB;
         hw.free_ram = 9 * GIB;
-        assert!(recommend(&info, &hw).unwrap()["profile"].is_null());
+        assert!(recommend(&info, &hw, None).unwrap()["profile"].is_null());
         hw.cuda = true;
         hw.total_vram = Some(32 * GIB);
         hw.free_vram = Some(29 * GIB);
-        assert_eq!(recommend(&info, &hw).unwrap()["profile"]["backend"], "gpu");
+        assert_eq!(
+            recommend(&info, &hw, None).unwrap()["profile"]["backend"],
+            "gpu"
+        );
         hw.free_vram = Some(3 * GIB);
-        assert!(recommend(&info, &hw).unwrap()["profile"].is_null());
+        assert!(recommend(&info, &hw, None).unwrap()["profile"].is_null());
         hw.held_vram = 25 * GIB;
-        assert_eq!(recommend(&info, &hw).unwrap()["profile"]["backend"], "gpu");
+        assert_eq!(
+            recommend(&info, &hw, None).unwrap()["profile"]["backend"],
+            "gpu"
+        );
     }
     #[test]
     fn reduce_context_and_credit_only_own_memory() {
@@ -612,7 +810,7 @@ mod tests {
         hw.held_ram = 22 * GIB;
         let mut info = model();
         info.kv_bytes = Some(256 * 1024);
-        let rec = recommend(&info, &hw).unwrap();
+        let rec = recommend(&info, &hw, None).unwrap();
         assert_eq!(rec["reduced"], true);
         assert_eq!(
             assess(&info, &hw, &rec["profile"]).unwrap()["blocked"],
@@ -623,7 +821,7 @@ mod tests {
             true
         );
         hw.held_ram = 0;
-        assert!(recommend(&info, &hw).unwrap()["profile"].is_null());
+        assert!(recommend(&info, &hw, None).unwrap()["profile"].is_null());
     }
     #[test]
     fn only_lookup_table_is_pageable() {
@@ -643,7 +841,7 @@ mod tests {
             free_ram: 12 * GIB,
             ..pc()
         };
-        let r = recommend(&info, &hw).unwrap();
+        let r = recommend(&info, &hw, None).unwrap();
         assert_eq!(
             r["fullRam"].as_u64().unwrap() - r["ram"].as_u64().unwrap(),
             2 * GIB
@@ -652,7 +850,7 @@ mod tests {
             total_ram: 12 * GIB,
             ..hw
         };
-        assert!(recommend(&info, &small).unwrap()["profile"].is_null());
+        assert!(recommend(&info, &small, None).unwrap()["profile"].is_null());
     }
     #[test]
     fn partial_layers_exclude_output() {

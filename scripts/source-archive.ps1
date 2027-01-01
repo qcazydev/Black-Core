@@ -3,7 +3,7 @@
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 Set-Location $root
-$files=@('.gitignore','index.html','package.json','pnpm-lock.yaml','README.md','tsconfig.json',
+$files=@('.gitignore','.gitattributes','index.html','package.json','pnpm-lock.yaml','README.md','CHANGELOG.md','tsconfig.json',
     'src-tauri/build.rs','src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/tauri.conf.json',
     'installer/BlackCore.nsi','installer/WorkFolders.nsh')
 $folders=@('docs','public','src','src-tauri/capabilities','src-tauri/icons','src-tauri/src','scripts','tests','runtime/licenses')

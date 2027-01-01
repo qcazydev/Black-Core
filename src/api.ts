@@ -173,6 +173,14 @@ export type EngineStatus = {
   layers: number | null;
   profile?: Tuning;
   gpuBuffers?: number;
+  released?: {
+    pid: number;
+    resident?: number;
+    ramBefore?: number;
+    ramAfter?: number;
+    vramBefore?: number;
+    vramAfter?: number;
+  };
   progress: number | null;
 };
 export type LocalModel = {

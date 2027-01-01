@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
+  Archive,
+  BookOpen,
+  LibraryBig,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -52,7 +55,13 @@ import Library from "./Library";
 import Monitor from "./Monitor";
 import Connections from "./Connections";
 import FreeModels from "./FreeModels";
-import Workspace from "./Workspace";
+import Workspace, { ReviewDialog } from "./Workspace";
+import Catalog from "./Catalog";
+import Backup from "./Backup";
+import Performance from "./Performance";
+import { Skills, MemoryEditor, Compression } from "./Knowledge";
+import { ModelTools, StudioSettings, Reload } from "./ModelTools";
+import "./studio110.css";
 type Studio = ReturnType<typeof useStudio>;
 const appWindow = getCurrentWindow();
 function Spark({ values }: { values: (number | undefined)[] }) {
@@ -205,6 +214,9 @@ function Sidebar({
             ["connections", "Подключения", Plug],
             ["monitor", "Мониторинг", Activity],
             ["free", "Бесплатные модели", Gift],
+            ["catalog", "Каталог моделей", LibraryBig],
+            ["skills", "Навыки", BookOpen],
+            ["backup", "Резервные копии", Archive],
           ] as const
         ).map(([id, label, Icon]) => (
           <button
@@ -385,7 +397,7 @@ function Sidebar({
         <Settings2 />
         Настройки
         <span className="fill" />
-        <span className="mono">1.0.7</span>
+        <span className="mono">1.1.0</span>
       </button>
     </aside>
   );
@@ -393,13 +405,18 @@ function Sidebar({
 function Facts({ a, stats: t }: { a: Studio; stats?: Stats }) {
   const latest = a.samples.at(-1);
   const last = a.current?.messages.findLast((m) => m.role === "assistant");
-  const run = a.runs.find((r) => r.id === last?.id);
+  const run = a.runs.find((r) => r.id === (last?.runId ?? last?.id));
+  const active =
+    a.cfg.provider === "builtin" && a.engine.state === "ready"
+      ? a.engine.context
+      : null;
   const rows = [
     ["Модель", last?.model || "Недоступно"],
     ["Провайдер", run ? providers[run.provider] : "Недоступно"],
     ["Токенов на входе", num(t?.inputTokens, 0)],
     ["На выходе", num(t?.outputTokens, 0)],
-    ["Контекст", num(t?.context, 0)],
+    ["Окно при ответе", num(t?.context, 0)],
+    ...(active ? [["Текущее окно", num(active, 0)]] : []),
     ["До первого токена", num(t?.ttftMs, 0, " мс")],
     [
       "Генерация",
@@ -427,6 +444,38 @@ function Facts({ a, stats: t }: { a: Studio; stats?: Stats }) {
         Все измерения
       </button>
     </div>
+  );
+}
+function Backups({ a }: { a: Studio }) {
+  const [downloading, setDownloading] = useState(true);
+  useEffect(() => {
+    let live = true;
+    async function check() {
+      try {
+        const q = await rpc("engine.catalog.queue");
+        if (live) setDownloading(!!q?.active);
+      } catch (e) {
+        if (live) a.warn(e);
+      }
+    }
+    void check();
+    const timer = setInterval(check, 2000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, []);
+  return downloading ||
+    a.busy ||
+    a.download ||
+    a.engine.state === "loading" ||
+    a.unloading ? (
+    <div className="page">
+      <h1>Резервные копии</h1>
+      <p>Дождитесь завершения активных задач и загрузок.</p>
+    </div>
+  ) : (
+    <Backup flush={a.flush} onError={a.warn} />
   );
 }
 function Preferences({ a }: { a: Studio }) {
@@ -461,6 +510,7 @@ function Preferences({ a }: { a: Studio }) {
           onChange={() => a.patch({ autoLoad: !a.s.autoLoad })}
         />
       </label>
+      <StudioSettings a={a} />
       <h3>Интерфейс</h3>
       <label>
         <span>Размер текста диалога</span>
@@ -495,7 +545,7 @@ function Preferences({ a }: { a: Studio }) {
         <ChevronRight />
       </button>
       <h3>О приложении</h3>
-      <p>Black Core 1.0.7 · Windows x64 · llama.cpp</p>
+      <p>Black Core 1.1.0 · Windows x64 · llama.cpp</p>
       <p>
         История, вложения и настройки хранятся на компьютере в SQLite. Ключи API
         сохраняются отдельно в диспетчере учётных данных Windows. Измерения
@@ -532,6 +582,7 @@ function App() {
     project: string;
     text: string;
   }>();
+  const [summaryOpen, showSummary] = useState(false);
   const [review, setReview] = useState(0);
   const [rename, setRename] = useState<Conversation>(),
     [project, setProject] = useState<Project>();
@@ -573,7 +624,7 @@ function App() {
   const state =
     cfg.provider === "builtin"
       ? {
-          idle: "Не загружена",
+          idle: a.releasedPath ? "Модель выгружена" : "Не загружена",
           loading: "Загрузка…",
           ready: "Подключено",
           error: "Ошибка",
@@ -601,9 +652,19 @@ function App() {
   };
   const open = (
     dest:
-      "library" | "connections" | "workspace" | "project" | "models" | "review",
+      | "context"
+      | "library"
+      | "connections"
+      | "workspace"
+      | "project"
+      | "models"
+      | "review",
   ) => {
-    if (dest === "project") void pickProject(true);
+    if (dest === "context") {
+      if (engine.path && s.local.some((m) => m.path === engine.path))
+        a.patch({ active: engine.path });
+      a.setPage("library");
+    } else if (dest === "project") void pickProject(true);
     else if (dest === "workspace" || dest === "review") {
       if (dest === "review") setReview((v) => v + 1);
       a.patch({ panel: true });
@@ -668,16 +729,18 @@ function App() {
     a.setPage("chat");
   };
   const ctx =
-    stats?.context ??
-    (cfg.provider === "builtin"
-      ? engine.context
-      : a.models[cfg.provider]?.find((m) => m.id === cfg.model)?.context);
+    cfg.provider === "builtin"
+      ? engine.state === "ready"
+        ? engine.context
+        : null
+      : (stats?.context ??
+        a.models[cfg.provider]?.find((m) => m.id === cfg.model)?.context);
   const used =
     stats?.inputTokens != null && stats.outputTokens != null
       ? stats.inputTokens + stats.outputTokens
       : undefined;
   const ctxPct =
-    ctx && used != null ? Math.min(100, Math.round((used * 100) / ctx)) : null;
+    ctx && used != null ? Math.min(100, Math.floor((used * 100) / ctx)) : null;
   return (
     <div
       className={
@@ -707,7 +770,7 @@ function App() {
           <>
             <button
               className="topmodel"
-              disabled={a.busy}
+              disabled={a.busy && engine.state !== "ready"}
               onClick={() => showModels(true)}
             >
               <span className="ell">
@@ -729,7 +792,15 @@ function App() {
         {a.page === "chat" && (
           <button
             className="topinfo mono"
-            title="Показатели последнего ответа"
+            title={
+              ctx && used != null
+                ? "Последний запрос и ответ · " +
+                  num(used, 0) +
+                  " из " +
+                  num(ctx, 0) +
+                  " токенов текущего окна"
+                : "Показатели последнего ответа"
+            }
             onClick={() => {
               setTab("stats");
               a.patch({ panel: true });
@@ -799,6 +870,31 @@ function App() {
           <main className={a.page === "chat" ? "mainchat" : "pages"}>
             {a.page === "chat" && (
               <Chat
+                supportsAgent={a.supportsAgent}
+                status={
+                  <>
+                    {cfg.provider === "builtin" &&
+                      engine.state === "idle" &&
+                      a.releasedPath && <Reload a={a} />}
+                    {((ctxPct ?? 0) >= 80 || c.summary) && (
+                      <div className="assistLine row spread">
+                        <span>
+                          {c.summary
+                            ? "Для ранних сообщений используется сводка"
+                            : "Осталось " +
+                              num(Math.max(0, ctx! - used!), 0) +
+                              " ток. в окне"}
+                        </span>
+                        <button
+                          disabled={a.busy}
+                          onClick={() => showSummary(true)}
+                        >
+                          {c.summary ? "Изменить сводку" : "Сжать историю"}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                }
                 key={c.id}
                 chat={c}
                 config={cfg}
@@ -819,8 +915,34 @@ function App() {
                 onError={a.warn}
               />
             )}
+            {a.page === "catalog" && (
+              <Catalog
+                offline={a.offline}
+                onError={a.warn}
+                onImported={(path) =>
+                  void a
+                    .importPaths([path])
+                    .then(() => a.setPage("library"))
+                    .catch(a.warn)
+                }
+              />
+            )}
+            {a.page === "skills" && (
+              <Skills
+                skills={a.skills}
+                save={a.saveSkills}
+                projects={Object.values(a.projects)}
+                project={a.project}
+                change={a.projectChange}
+                cfg={cfg}
+                tools={a.supportsAgent}
+                warn={a.warn}
+              />
+            )}
+            {a.page === "backup" && <Backups a={a} />}
             {a.page === "library" && (
               <Library
+                renderPerformance={(m) => <Performance model={m} studio={a} />}
                 models={s.local}
                 hardware={a.samples.at(-1)}
                 folders={a.folders}
@@ -835,8 +957,10 @@ function App() {
                   a.patch({ profiles: { ...s.profiles, [path]: d } })
                 }
                 select={(path) => a.patch({ active: path })}
-                load={(m) => a.loadEngine(m).catch(a.warn)}
-                unload={a.unload}
+                load={(m, confirmedContext) =>
+                  a.loadEngine(m, confirmedContext).catch(a.warn)
+                }
+                unload={() => void a.unload()}
                 add={a.importModels}
                 remove={(m) => {
                   if (
@@ -886,7 +1010,8 @@ function App() {
                 discover={a.discover}
                 offline={a.offline}
                 onNetwork={a.network}
-                onLibrary={() => a.setPage("library")}
+                localContext={engine.state === "ready" ? engine.context : null}
+                onLibrary={() => open("context")}
                 onChat={() => a.setPage("chat")}
                 onError={a.warn}
               />
@@ -933,6 +1058,8 @@ function App() {
               </div>
               {tab === "project" ? (
                 <Workspace
+                  project={a.project}
+                  busyAgent={a.busy}
                   key={c.id}
                   root={a.project?.root || ""}
                   offline={a.offline}
@@ -954,7 +1081,26 @@ function App() {
                   onError={a.warn}
                 />
               ) : (
-                <Facts a={a} stats={latest?.stats} />
+                <div className="statsScroll">
+                  <Facts a={a} stats={latest?.stats} />
+                  <div className="contextInfo">
+                    {ctx != null && used != null && (
+                      <>
+                        <progress max={ctx} value={used} />
+                        <p>
+                          Занято {num(used, 0)} · свободно{" "}
+                          {num(Math.max(0, ctx - used), 0)} ток.
+                        </p>
+                      </>
+                    )}
+                    <button
+                      disabled={a.busy || !c.messages.length}
+                      onClick={() => showSummary(true)}
+                    >
+                      {c.summary ? "Изменить сводку" : "Сжать историю"}
+                    </button>
+                  </div>
+                </div>
               )}
             </aside>
           )}
@@ -965,6 +1111,15 @@ function App() {
           Открытие хранилища…
         </div>
       )}
+      {summaryOpen && c && (
+        <Compression
+          key={c.id}
+          chat={c}
+          save={(chat) => a.update(chat)}
+          close={() => showSummary(false)}
+        />
+      )}
+      {a.review && <ReviewDialog review={a.review} />}
       {modal && (
         <div
           className="veil"
@@ -986,76 +1141,81 @@ function App() {
               </button>
             </header>
             {modelsOpen && (
-              <div className="switcher">
-                <h3>На этом компьютере</h3>
-                {s.local.map((m) => (
+              <>
+                <ModelTools a={a} close={dismiss} />
+                <div className="switcher">
+                  <h3>На этом компьютере</h3>
+                  {s.local.map((m) => (
+                    <button
+                      key={m.path}
+                      disabled={
+                        a.busy || a.unloading || engine.state === "loading"
+                      }
+                      onClick={() => {
+                        if (m.path === engine.path && engine.state === "ready")
+                          goChat();
+                        else a.loadEngine(m).then(goChat).catch(a.warn);
+                        dismiss();
+                      }}
+                    >
+                      <HardDrive />
+                      <span className="ell">{m.name}</span>
+                      <small>
+                        {m.path === engine.path ? "В памяти" : gib(m.size)}
+                      </small>
+                    </button>
+                  ))}
                   <button
-                    key={m.path}
-                    disabled={a.busy || engine.state === "loading"}
                     onClick={() => {
-                      if (m.path === engine.path && engine.state === "ready")
-                        goChat();
-                      else a.loadEngine(m).then(goChat).catch(a.warn);
                       dismiss();
+                      open("library");
                     }}
                   >
-                    <HardDrive />
-                    <span className="ell">{m.name}</span>
-                    <small>
-                      {m.path === engine.path ? "В памяти" : gib(m.size)}
-                    </small>
+                    <Plus />
+                    Добавить или настроить GGUF
+                    <ArrowRight />
                   </button>
-                ))}
-                <button
-                  onClick={() => {
-                    dismiss();
-                    open("library");
-                  }}
-                >
-                  <Plus />
-                  Добавить или настроить GGUF
-                  <ArrowRight />
-                </button>
-                <h3>Другие провайдеры</h3>
-                {(Object.keys(s.configs) as Provider[])
-                  .filter((p) => p !== "builtin")
-                  .map((p) => {
-                    const cfg = s.configs[p];
-                    const list = a.models[p] || [];
-                    const items =
-                      cfg.model && !list.some((m) => m.id === cfg.model)
-                        ? [{ id: cfg.model, name: cfg.model }, ...list]
-                        : list;
-                    return items.length ? (
-                      <div key={p}>
-                        <small>{providers[p]}</small>
-                        {items.map((m) => (
-                          <button
-                            key={m.id}
-                            disabled={a.busy || (cloud(cfg) && a.offline)}
-                            onClick={() => choose(p, m.id)}
-                          >
-                            {cloud(cfg) ? <Cloud /> : <Bot />}
-                            <span className="ell">{m.name || m.id}</span>
-                            {p === s.provider && cfg.model === m.id && (
-                              <Check />
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    ) : null;
-                  })}
-                <button
-                  onClick={() => {
-                    dismiss();
-                    open("connections");
-                  }}
-                >
-                  <Plug />
-                  Настроить подключение
-                  <ArrowRight />
-                </button>
-              </div>
+                  <h3>Другие провайдеры</h3>
+                  {(Object.keys(s.configs) as Provider[])
+                    .filter((p) => p !== "builtin")
+                    .map((p) => {
+                      const cfg = s.configs[p];
+                      const list = a.models[p] || [];
+                      const items =
+                        cfg.model && !list.some((m) => m.id === cfg.model)
+                          ? [{ id: cfg.model, name: cfg.model }, ...list]
+                          : list;
+                      return items.length ? (
+                        <div key={p}>
+                          <small>{providers[p]}</small>
+                          {items.map((m) => (
+                            <button
+                              key={m.id}
+                              disabled={a.busy || (cloud(cfg) && a.offline)}
+                              onClick={() => choose(p, m.id)}
+                            >
+                              {cloud(cfg) ? <Cloud /> : <Bot />}
+                              <span className="ell">{m.name || m.id}</span>
+                              {p === s.provider && cfg.model === m.id && (
+                                <Check />
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null;
+                    })}
+                  <button
+                    onClick={() => {
+                      dismiss();
+                      open("connections");
+                    }}
+                  >
+                    <Plug />
+                    Настроить подключение
+                    <ArrowRight />
+                  </button>
+                </div>
+              </>
             )}
             {(rename || project) && (
               <form
@@ -1101,6 +1261,7 @@ function App() {
                         }
                       />
                     </label>
+                    <MemoryEditor value={project} set={setProject} />
                   </>
                 )}
                 <button type="submit" className="primary">

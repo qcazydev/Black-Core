@@ -62,14 +62,15 @@ try {
         };
       }
       const access = location.search === "?access";
-      if (access || location.search === "?retry" || continuing) {
+      const fullWindow = location.search === "?context";
+      if (fullWindow || access || location.search === "?retry" || continuing) {
         const path = "C:\\models\\Reasoner.gguf";
         const config = {
           provider: "builtin",
           model: "Reasoner",
           baseUrl: "",
           context: 8192,
-          maxTokens: 2048,
+          maxTokens: fullWindow ? 100000 : 2048,
           reasoning: "on",
         };
         db.settings.main = {
@@ -78,10 +79,12 @@ try {
           active: path,
           configs: { builtin: config },
           generations: { [path]: { ...config } },
+          profiles: { [path]: { backend: "cpu", context: 8192, layers: 0 } },
           local: [
             {
               path,
               name: config.model,
+              contextMax: 1048576,
               size: 1024 ** 3,
               estimate: 2 * 1024 ** 3,
             },
@@ -99,10 +102,12 @@ try {
               at,
               role: "assistant",
               model: config.model,
-              content: continuing ? prefix : "",
+              content: continuing || fullWindow ? prefix : "",
               reasoning: "Сначала переведу часы в минуты…",
               truncated: true,
-              stats: { outputTokens: 2048 },
+              stats: fullWindow
+                ? { inputTokens: 5694, outputTokens: 2498, context: 8192 }
+                : { outputTokens: 2048 },
             },
           ],
         };
@@ -114,6 +119,8 @@ try {
             model: config.model,
             path,
             context: config.context,
+            profile: { backend: "cpu", context: 8192, layers: 0 },
+            layers: 0,
             backend: "cpu",
             log: [],
           },
@@ -176,6 +183,19 @@ try {
               return null;
             case "monitor":
               return { at: Date.now() };
+            case "engine.load":
+              if (!fullWindow) throw Error("Unexpected load");
+              window.__retryFixture.lastLoad = structuredClone(data);
+              return Object.assign(window.__retryFixture.engine, {
+                context: data.context,
+                profile: {
+                  backend: data.backend,
+                  context: data.context,
+                  layers: data.layers,
+                  threads: data.threads,
+                },
+                layers: data.layers,
+              });
             case "engine.status":
               return (
                 window.__retryFixture?.engine ?? { state: "idle", log: [] }
@@ -236,13 +256,14 @@ try {
                 rejected: [],
               };
             case "engine.recommend":
+              if (fullWindow) window.__retryFixture.requested = data.context;
               return {
                 hardware: { cores: 4, logical: 8, cuda: true },
                 profile: {
                   backend: "mixed",
                   layers: 6,
                   threads: 4,
-                  context: 4096,
+                  context: fullWindow ? data.context : 4096,
                 },
                 ram: 1024 ** 3,
                 vram: 512 * 1024 ** 2,
@@ -263,7 +284,28 @@ try {
                 maxGpu: 6,
                 mixedLayers: 6,
                 backend: data.backend,
-                blocked: data.backend === "gpu",
+                blocked:
+                  data.backend === "gpu" ||
+                  (fullWindow && data.context > 100000),
+                canOverride: fullWindow && data.context > 100000,
+                alternative:
+                  fullWindow && data.context > 100000 && data.suggestAlternative
+                    ? {
+                        requested: data.context,
+                        reduced: true,
+                        modelLimit: 1048576,
+                        profile: {
+                          backend: "mixed",
+                          layers: 4,
+                          threads: 4,
+                          context: 65536,
+                        },
+                        hardware: { cores: 4, logical: 8, cuda: true },
+                        ram: 1e9,
+                        vram: 1e9,
+                        kv: 1e8,
+                      }
+                    : undefined,
                 ram: 1024 ** 3,
                 vram: 0,
                 freeRam: 8 * 1024 ** 3,
@@ -272,7 +314,12 @@ try {
                 contextMax: 8192,
                 totalLayers: 16,
                 layers: data.layers ?? 0,
-                warning: data.backend === "gpu" ? "Не хватает VRAM" : null,
+                warning:
+                  data.backend === "gpu"
+                    ? "Не хватает VRAM"
+                    : fullWindow && data.context > 100000
+                      ? "Экспериментальное расширение"
+                      : null,
               };
             case "ai.key":
               if (freeProvider) {
@@ -713,6 +760,84 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     "PASS. Continuations preserve one reply across errors and limits.",
+  );
+
+  await page.goto("http://localhost:5173/?context");
+  const enlarge = button("Увеличить контекст");
+  await enlarge.waitFor();
+  assert.equal(await resume.count(), 0);
+  assert.ok(
+    (await page.locator("main").textContent()).includes(
+      "Окно контекста заполнено",
+    ),
+  );
+  await enlarge.click();
+  const contextField = page.getByLabel("Контекст, токенов", { exact: true });
+  assert.equal(await contextField.inputValue(), "8192");
+  await button("Проверить 100 000").click();
+  await button("Применить").waitFor();
+  assert.equal(
+    await page.evaluate(() => window.__retryFixture.requested),
+    100000,
+  );
+  assert.equal(await contextField.inputValue(), "8192");
+  await button("Применить").click();
+  assert.equal(await contextField.inputValue(), "100000");
+  await button("Автоподбор настроек").click();
+  await button("Применить").waitFor();
+  assert.equal(
+    await page.evaluate(() => window.__retryFixture.requested),
+    100000,
+  );
+  await page.waitForFunction(
+    () =>
+      window.__retryFixture.db.settings.main.profiles[
+        window.__retryFixture.engine.path
+      ].context === 100000,
+  );
+  assert.equal(
+    await page.evaluate(() => window.__retryFixture.engine.context),
+    8192,
+  );
+  console.log(
+    "PASS. Full context, 100k preview, explicit apply, persisted target, running model unchanged.",
+  );
+
+  await contextField.fill("1500001");
+  await contextField.blur();
+  const decline = button("Оставить мой размер");
+  await decline.waitFor();
+  await button("Применить рекомендацию").waitFor();
+  await shot("manual-context-warning");
+  assert.equal(await contextField.inputValue(), "1500001");
+  await decline.click();
+  assert.equal(await page.locator(".advice").count(), 0);
+  assert.equal(await contextField.inputValue(), "1500001");
+  const customLoad = button("Перезагрузить с моим размером");
+  allowDialog = false;
+  await customLoad.click();
+  assert.match(dialogs.at(-1), /Экспериментальное расширение/);
+  assert.equal(
+    await page.evaluate(() => window.__retryFixture.lastLoad),
+    undefined,
+  );
+  assert.equal(await contextField.inputValue(), "1500001");
+  allowDialog = true;
+  await customLoad.click();
+  await page.waitForFunction(
+    () => window.__retryFixture.engine.context === 1500001,
+  );
+  const manual = await page.evaluate(() => window.__retryFixture);
+  assert.equal(manual.lastLoad.confirmedContext, 1500001);
+  assert.equal(
+    manual.db.settings.main.profiles[manual.engine.path].confirmedContext,
+    undefined,
+  );
+  await button("В чат").click();
+  await resume.waitFor();
+  assert.equal(await enlarge.count(), 0);
+  console.log(
+    "PASS. Arbitrary manual window, decline smaller suggestion, cancel, one-time consent and resume.",
   );
 
   await page.goto("http://localhost:5173/?access");

@@ -1,4 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  applyGroup,
+  originals,
+  type Review,
+  type Change as GroupChange,
+} from "./agent";
+import type { Project } from "./Chat";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { diffLines } from "diff";
@@ -40,6 +47,8 @@ type Props = {
   onAttach: (name: string, content: string) => void;
   onReviewed: (edit: Proposal) => void;
   proposals: Proposal[];
+  project?: Project;
+  busyAgent?: boolean;
   review: number;
   snippet?: string;
   onConsume: () => void;
@@ -91,6 +100,8 @@ const commands = [
   "node --test",
   "npm test",
   "npm run build",
+  "npm run lint",
+  "cargo clippy --offline",
   "cargo test --offline",
   "cargo build --offline",
   "python -I -m unittest discover",
@@ -286,6 +297,198 @@ function Comparison({ change }: { change: Change }) {
   );
 }
 
+export function ReviewDialog({
+  review,
+  undo = false,
+}: {
+  review: Review;
+  undo?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [selected, setSelected] = useState(review.changes);
+  useEffect(() => {
+    const d = ref.current!;
+    d.showModal();
+    return () => d.close();
+  }, []);
+  return createPortal(
+    <dialog
+      className="groupReview"
+      ref={ref}
+      onCancel={(e) => {
+        e.preventDefault();
+        review.resolve(null);
+      }}
+    >
+      <header className="row spread">
+        <h2>{review.title}</h2>
+        <button
+          className="icon"
+          title="Закрыть сравнение"
+          onClick={() => review.resolve(null)}
+        >
+          <X />
+        </button>
+      </header>
+      <section>
+        {review.changes.map((c, index) => (
+          <details key={c.path} open={index === 0}>
+            <summary>
+              <label onClick={(e) => e.stopPropagation()}>
+                {!undo && (
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(c)}
+                    onChange={(e) =>
+                      setSelected(
+                        e.target.checked
+                          ? [...selected, c]
+                          : selected.filter((s) => s !== c),
+                      )
+                    }
+                  />
+                )}{" "}
+                {c.path}
+              </label>
+            </summary>
+            <Comparison change={c} />
+          </details>
+        ))}
+      </section>
+      <footer className="row spread">
+        <button onClick={() => review.resolve(null)}>
+          {undo ? "Отмена" : "Отклонить все"}
+        </button>
+        <small>
+          {undo
+            ? "Будут проверены внешние изменения"
+            : "Невыбранные правки будут отклонены"}
+        </small>
+        <button
+          className="primary"
+          disabled={!selected.length}
+          onClick={() => review.resolve(selected)}
+        >
+          {undo
+            ? "Подтвердить откат"
+            : "Применить выбранные · " + selected.length}
+        </button>
+      </footer>
+    </dialog>,
+    document.body,
+  );
+}
+
+type Point = {
+  id: number;
+  at: number;
+  status: string;
+  paths: string[];
+  canUndo: boolean;
+};
+function PointList({
+  root,
+  refresh,
+  onError,
+  busy,
+}: {
+  root: string;
+  refresh: () => void;
+  onError: (s: string) => void;
+  busy?: boolean;
+}) {
+  const [points, setPoints] = useState<Point[]>([]);
+  const [git, setGit] = useState<{
+    repository: boolean;
+    status: string;
+    diff: string;
+    truncated: boolean;
+  }>();
+  const [review, setReview] = useState<Review>();
+  useEffect(() => {
+    rpc<Point[]>("ws.checkpoints", { root })
+      .then((v) => setPoints(v || []))
+      .catch((e) => onError(String(e)));
+  }, [root]);
+  async function undo(point: Point) {
+    try {
+      const { changes } = await rpc<{ changes: GroupChange[] }>(
+        "ws.inspectGroup",
+        { root, id: point.id },
+      );
+      const chosen = await new Promise<GroupChange[] | null>((resolve) =>
+        setReview({ title: "Откат точки №" + point.id, changes, resolve }),
+      );
+      setReview(undefined);
+      if (!chosen) return;
+      const removing = changes.filter((c) => c.updated === null);
+      if (
+        removing.length &&
+        !confirm(
+          "При откате будут удалены созданные файлы\n" +
+            removing.map((c) => c.path).join("\n"),
+        )
+      )
+        return;
+      await rpc("ws.undoGroup", {
+        root,
+        id: point.id,
+        confirmed: true,
+        deleteConfirmed: !!removing.length,
+      });
+      refresh();
+    } catch (e) {
+      onError(String(e));
+    }
+  }
+  return (
+    <div className="pointList">
+      <button
+        onClick={() =>
+          rpc<any>("ws.git", { root })
+            .then(setGit)
+            .catch((e) => onError(String(e)))
+        }
+      >
+        Git · состояние и diff
+      </button>
+      {git && (
+        <details open>
+          <summary>
+            {git.repository ? "Рабочая копия" : "В этой папке нет репозитория"}
+          </summary>
+          {git.repository && (
+            <pre>
+              {git.status || "Нет изменений"}
+              {"\n"}
+              {git.diff}
+              {git.truncated && "\nПоказана часть изменений"}
+            </pre>
+          )}
+        </details>
+      )}
+      {points.map((p) => (
+        <article key={p.id}>
+          <div className="row spread">
+            <b>Точка №{p.id}</b>
+            <small>{date.format(p.at * 1000)}</small>
+          </div>
+          <p>{p.paths.join(", ")}</p>
+          {p.canUndo ? (
+            <button disabled={busy} onClick={() => undo(p)}>
+              Сравнить и откатить
+            </button>
+          ) : (
+            <small>
+              {p.status === "undone" ? "Отменена" : "Откат недоступен"}
+            </small>
+          )}
+        </article>
+      ))}
+      {review && <ReviewDialog review={review} undo />}
+    </div>
+  );
+}
 function Tree({
   root,
   path,
@@ -395,6 +598,8 @@ function Panel({
   onAttach,
   onReviewed,
   proposals: pending,
+  project,
+  busyAgent,
   review,
   snippet,
   onConsume,
@@ -406,6 +611,35 @@ function Panel({
     if (pending.length) setTab("changes");
   }, [review, pending.length]);
   const [version, setVersion] = useState(0);
+  const previouslyBusy = useRef(false);
+  useEffect(() => {
+    if (previouslyBusy.current && !busyAgent) setVersion((n) => n + 1);
+    previouslyBusy.current = !!busyAgent;
+  }, [busyAgent]);
+  const [group, setGroup] = useState<Review>();
+  async function reviewAll() {
+    if (!project || !pending.length || busy) return;
+    setBusy(true);
+    try {
+      const changes = await originals(project, pending);
+      if (!changes.length)
+        throw Error("Все файлы уже совпадают с предложениями.");
+      const accepted = await new Promise<GroupChange[] | null>((resolve) =>
+        setGroup({ changes, title: "Изменения проекта", resolve }),
+      );
+      setGroup(undefined);
+      if (accepted) {
+        await applyGroup(project, accepted);
+        refresh();
+        setTab("actions");
+      }
+      for (const proposal of pending) onReviewed(proposal);
+    } catch (e) {
+      showError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
   const [query, setQuery] = useState("");
   const [actions, setActions] = useState<Action[]>([]);
   const [mode, setMode] = useState<Mode>();
@@ -538,12 +772,21 @@ function Panel({
     try {
       const { path, original, updated, undo, source } = change;
       const data = undo ? { id: undo } : { path, original, updated };
-      await rpc(undo ? "ws.undo" : "ws.apply", {
-        ...data,
-        root,
-        confirmed: true,
-        deleteConfirmed: mode === "confirmDelete",
-      });
+      if (source && project)
+        await rpc("ws.applyGroup", {
+          root,
+          changes: [{ path, original, updated }],
+          ignore: project.excludes,
+          confirmed: true,
+          deleteConfirmed: mode === "confirmDelete",
+        });
+      else
+        await rpc(undo ? "ws.undo" : "ws.apply", {
+          ...data,
+          root,
+          confirmed: true,
+          deleteConfirmed: mode === "confirmDelete",
+        });
       if (source) onReviewed(source);
       setMode(undefined);
       setChange(undefined);
@@ -690,7 +933,22 @@ function Panel({
               )}
             </label>
           )}
+          {group && <ReviewDialog review={group} />}
           <div className="ws-scroll">
+            {tab === "actions" && (
+              <PointList
+                key={version}
+                root={root}
+                refresh={refresh}
+                busy={busyAgent}
+                onError={onError}
+              />
+            )}
+            {tab === "changes" && pending.length > 1 && (
+              <button disabled={busy || busyAgent} onClick={reviewAll}>
+                Сравнить все · {pending.length}
+              </button>
+            )}
             {tab === "files" && (
               <Tree
                 key={version}

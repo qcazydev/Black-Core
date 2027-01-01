@@ -42,6 +42,7 @@ type Props = {
   offline: boolean;
   onNetwork: (offline: boolean) => void;
   onLibrary: () => void;
+  localContext: number | null;
   onFree: () => void;
   onKeyChanged: (provider: Provider) => void;
   generating: boolean;
@@ -267,7 +268,7 @@ function Generation({
                 ? "Модель получит запрос без этапа рассуждения."
                 : cfg.limitReasoning === false
                   ? "Рассуждение и итоговый текст расходуют общий лимит ответа."
-                  : `На рассуждение отводится до ${Math.floor(cfg.maxTokens / 2)} токенов из ${cfg.maxTokens}, если шаблон модели поддерживает ограничение.`}{" "}
+                  : "Если шаблон поддерживает ограничение, на рассуждение отводится до половины доступного бюджета ответа."}{" "}
               Окно контекста задаёт объём всей переписки вместе с ответом.
             </p>
           </div>
@@ -617,14 +618,24 @@ function Connection(props: Props) {
             </div>
             <button className="cn-control primary" onClick={onLibrary}>
               <Database />
-              Библиотека
+              Настроить контекст
               <ArrowUpRight />
             </button>
           </div>
           <p className="cn-note">
-            В библиотеке можно настроить размер контекста и распределение
-            нагрузки между процессором и видеокартой.
+            {props.localContext
+              ? `Сейчас загружено окно на ${num(props.localContext, 0)} токенов. `
+              : "Модель выгружена. "}
+            В окно входят история, вложения, рассуждения и ответ. Измените
+            размер в «Локальных моделях» и загрузите модель заново.
           </p>
+          {props.localContext && cfg.maxTokens >= props.localContext ? (
+            <p role="status" className="warnbox">
+              Лимит ответа {num(cfg.maxTokens, 0)} не увеличивает окно. Для
+              ответа останется меньше {num(props.localContext, 0)} токенов после
+              обработки запроса.
+            </p>
+          ) : null}
         </section>
       ) : (
         <>
@@ -945,7 +956,11 @@ function Connection(props: Props) {
           <dl>
             <div>
               <dt>Контекст</dt>
-              <dd className="mono">{num(model?.context, 0)}</dd>
+              <dd className="mono">
+                {builtin && !props.localContext
+                  ? "Не загружена"
+                  : num(builtin ? props.localContext : model?.context, 0)}
+              </dd>
             </div>
             <div>
               <dt>Изображения</dt>

@@ -1,5 +1,6 @@
 //! Private, loopback-only llama.cpp instance. Files contain data and are never
 //! used as command lines. The caller only receives model IDs, never the token.
+mod catalog;
 mod tuning;
 mod web;
 use reqwest::{Client, Url};
@@ -93,6 +94,7 @@ struct Info {
     layers: Option<u64>,
     context: Option<u64>,
     kv_bytes: Option<u64>,
+    hybrid: Option<tuning::Hybrid>,
     file_type: Option<u64>,
     weights: Option<tuning::Weights>,
 }
@@ -178,6 +180,7 @@ impl<R: Read + Seek> Header<R> {
         let mut map = HashMap::new();
         let mut arch = String::new();
         let mut budget = 4_000_000;
+        let mut recurrent = None;
         for _ in 0..fields {
             let key = self.string()?;
             let kind = self.integer(4)?;
@@ -197,7 +200,18 @@ impl<R: Read + Seek> Header<R> {
                 9 => {
                     let kind = self.integer(4)?;
                     let count = self.integer(8)?;
-                    if kind == 8 {
+                    if key.ends_with(".attention.recurrent_layers")
+                        && matches!(kind, 0 | 7 | 4)
+                        && (1..=8192).contains(&count)
+                    {
+                        let width = Self::num_bytes(kind)?;
+                        let flags = (0..count)
+                            .map(|_| self.integer(width))
+                            .collect::<Result<Vec<_>>>()?;
+                        if flags.iter().all(|v| *v <= 1) {
+                            recurrent = Some((key, flags));
+                        }
+                    } else if kind == 8 {
                         if count > budget {
                             return Err("Превышен размер словаря GGUF".into());
                         }
@@ -284,9 +298,17 @@ impl<R: Read + Seek> Header<R> {
                 .checked_mul(kv_heads)?
                 .checked_mul(layers?)
         })();
+        let hybrid = recurrent.and_then(|(key, flags)| {
+            if key != format!("{arch}.attention.recurrent_layers") || flags.len() as u64 != layers?
+            {
+                return None;
+            }
+            tuning::Hybrid::from_metadata(&flags, value)
+        });
         Ok(Info {
             size,
             layers,
+            hybrid,
             file_type: map.get("general.file_type").copied(),
             weights: self
                 .tensor_sizes(
@@ -334,6 +356,9 @@ fn open_gguf(path: &Path, watch: bool) -> Result<(File, fs::Metadata)> {
 }
 fn inspect(path: &Path) -> Result<Info> {
     inspect_uncached(path, false)
+}
+pub(crate) fn backup_model(path: &Path) -> Json {
+    Ok(describe(path, &inspect(path)?, 4096))
 }
 fn inspect_uncached(path: &Path, watch: bool) -> Result<Info> {
     inspect_using(path, |member| {
@@ -490,11 +515,13 @@ fn describe(path: &Path, info: &Info, ctx: u64) -> Value {
            "estimate":info.size.saturating_add(overhead.unwrap_or(384*MIB)),
            "contextMax":info.context, "totalLayers":info.layers.map(|n| n+1)})
 }
+// Positive signed --ctx-size, leaving room for the server's 256-token alignment.
+const MAX_CONTEXT: u64 = (i32::MAX as u64 / 256) * 256;
 fn context(input: &Value) -> u64 {
     input["context"]
         .as_u64()
         .unwrap_or(4096)
-        .clamp(128, 1_048_576)
+        .clamp(1, MAX_CONTEXT)
 }
 fn model_path(input: &Value) -> Result<PathBuf> {
     input["path"]
@@ -571,7 +598,12 @@ fn scan(dir: PathBuf, input: Value) -> Json {
 }
 fn estimate(input: &Value, runtime: &Path) -> Json {
     let info = inspect(&model_path(input)?)?;
-    tuning::assess(&info, &tuning::hardware(runtime)?, input)
+    let hw = tuning::hardware(runtime)?;
+    let mut result = tuning::assess(&info, &hw, input)?;
+    if input["suggestAlternative"] == true && result["canOverride"] == true {
+        result["alternative"] = tuning::recommend(&info, &hw, Some(context(input)))?;
+    }
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -694,12 +726,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn connection() -> Result<(String, String)> {
+pub fn connection() -> Result<(String, String, u64)> {
     let mut engine = lock(&ENGINE);
     engine.check();
     if let Some(server) = &engine.server {
         if server.load_ms.is_some() {
-            return Ok((format!("{}/v1", server.url), server.token.clone()));
+            return Ok((
+                format!("{}/v1", server.url),
+                server.token.clone(),
+                server.ctx,
+            ));
         }
         return Err("Модель загружается. Дождитесь готовности.".into());
     }
@@ -710,6 +746,7 @@ pub fn connection() -> Result<(String, String)> {
 }
 
 pub fn cancel_download() {
+    catalog::pause_all();
     if let Some(cancel) = &*lock(&DOWNLOAD) {
         cancel.notify_one()
     }
@@ -808,6 +845,18 @@ fn launch(folder: &Path, path: &Path, backend: &str, input: &Value) -> Result<Ru
         .arg(name(path))
         .arg("--model")
         .arg(path);
+    // This server caps its chat slot at the GGUF training length, even when
+    // --ctx-size has allocated a larger KV cache. Only an explicitly confirmed
+    // extension can change the in-memory metadata for this child process.
+    if let Some(original) = input["contextMax"].as_u64().filter(|&n| n > 0 && ctx > n) {
+        let arch = input["arch"].as_str().ok_or("Нет архитектуры GGUF")?;
+        cmd.arg("--override-kv")
+            .arg(format!("{arch}.context_length=int:{ctx}"));
+        if matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen3moe") {
+            cmd.args(["--rope-scaling", "linear", "--rope-scale"])
+                .arg((ctx as f64 / original as f64).to_string());
+        }
+    }
     if let Some(n) = input["threads"].as_u64().filter(|n| *n != 0) {
         cmd.arg("--threads").arg(n.min(256).to_string());
     }
@@ -964,7 +1013,7 @@ async fn ready(id: u64) -> Result<()> {
         }
         let Ok(res) = client
             .get(format!("{url}/v1/models"))
-            .bearer_auth(token)
+            .bearer_auth(&token)
             .send()
             .await
         else {
@@ -983,11 +1032,35 @@ async fn ready(id: u64) -> Result<()> {
         if models["data"][0]["id"].as_str() != Some(model.as_str()) {
             return Err("llama.cpp сообщил другое имя модели".into());
         }
+        // With --parallel 1, n_ctx is the actual per-chat allocation, including
+        // any alignment performed by the packaged server. Keep the requested
+        // number separately in the profile.
+        let props = client
+            .get(format!("{url}/props"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| "Не удалось проверить размер контекста llama.cpp.")?
+            .json::<Value>()
+            .await
+            .map_err(|_| "Не удалось прочитать параметры llama.cpp.")?;
+        let actual = props["default_generation_settings"]["n_ctx"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or("Движок не сообщил размер контекста.")?;
         let mut ctl = lock(&ENGINE);
         if ctl.generation != id {
             return Err("Загрузка отменена".into());
         }
         let s = ctl.server.as_mut().ok_or("Модель выгружена")?;
+        if actual < s.ctx {
+            return Err(format!(
+                "Запрошено {} токенов, но движок выделил {actual}. Проверьте настройки модели.",
+                s.ctx
+            ));
+        }
+        s.ctx = actual;
         lock(&s.log).finished = true;
         if s.backend == "cuda" && lock(&s.log).layers != s.profile["layers"].as_u64() {
             return Err("llama.cpp не подтвердил запрошенное число слоёв на GPU. Уменьшите число слоёв или выберите CPU.".into());
@@ -1002,11 +1075,31 @@ async fn load(runtime: PathBuf, mut input: Value) -> Json {
     let previous = lock(&ENGINE).generation;
     let (runtime, plan) = tokio::task::spawn_blocking(move || {
         let checked = estimate(&input, &runtime)?;
-        if checked["blocked"] == true {
+        if !tuning::approved(&checked, &input) {
             return Err(checked["warning"]
                 .as_str()
                 .unwrap_or("Недостаточно памяти")
                 .to_string());
+        }
+        // Do not accept metadata or override keys from the webview.
+        input["contextMax"] = checked["contextMax"].clone();
+        input["arch"] = checked["arch"].clone();
+        if input["contextMax"]
+            .as_u64()
+            .is_some_and(|n| context(&input) > n)
+        {
+            let arch = input["arch"].as_str().unwrap_or_default();
+            if arch.is_empty()
+                || arch.len() > 64
+                || !arch
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                return Err(
+                    "Для этой архитектуры GGUF экспериментальное расширение окна недоступно."
+                        .into(),
+                );
+            }
         }
         input["backend"] = checked["backend"].clone();
         input["layers"] = checked["layers"].clone();
@@ -1345,12 +1438,43 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
             .map_err(|_| "Недоступна папка моделей")
     };
     match op {
+        op if op.starts_with("engine.catalog.") => {
+            catalog::call(app, op, data, library()?, offline).await
+        }
         "engine.status" => Ok(lock(&ENGINE).status()),
         "engine.unload" => {
-            let mut ctl = lock(&ENGINE);
-            crate::providers::check_idle()?;
-            ctl.stop();
-            Ok(ctl.status())
+            let before = crate::monitor::sample();
+            let (mut status, stopped, resident) = {
+                let mut ctl = lock(&ENGINE);
+                crate::providers::check_idle()?;
+                let mut stopped = None;
+                let mut resident = None;
+                if let Some(server) = ctl.server.as_mut() {
+                    let child = &mut server.child;
+                    if data["pid"]
+                        .as_u64()
+                        .is_some_and(|id| id != child.id() as u64)
+                    {
+                        return Err("Модель уже сменилась. Выгрузка отменена.".into());
+                    }
+                    resident = crate::monitor::working_set(child.id());
+                    if child.try_wait().map_err(io_error)?.is_none() {
+                        child.kill().map_err(io_error)?;
+                    }
+                    child.wait().map_err(io_error)?;
+                    stopped = Some(child.id());
+                }
+                ctl.stop();
+                (ctl.status(), stopped, resident)
+            };
+            if let Some(pid) = stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(330)).await;
+                let after = crate::monitor::sample();
+                status["released"] = json!({"pid":pid,"resident":resident,
+                    "ramBefore":before["ram"],"ramAfter":after["ram"],
+                    "vramBefore":before["vram"],"vramAfter":after["vram"]});
+            }
+            Ok(status)
         }
         "engine.cancel" => {
             cancel_download();
@@ -1384,7 +1508,11 @@ pub async fn call(app: &tauri::AppHandle, op: &str, data: Value, offline: bool) 
             tokio::task::spawn_blocking(move || {
                 if recommend {
                     let info = inspect(&model_path(&data)?)?;
-                    tuning::recommend(&info, &tuning::hardware(&runtime)?)
+                    tuning::recommend(
+                        &info,
+                        &tuning::hardware(&runtime)?,
+                        data["context"].as_u64(),
+                    )
                 } else {
                     estimate(&data, &runtime)
                 }
@@ -1767,7 +1895,7 @@ mod tests {
                         "{status}"
                     );
                 }
-                let (url, key) = connection().unwrap();
+                let (url, key, _) = connection().unwrap();
                 assert!(url.starts_with("http://127.0.0.1:"));
                 assert!(!status.to_string().contains(&key));
                 if let Some(old) = previous.take() {

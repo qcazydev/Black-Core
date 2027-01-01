@@ -1,7 +1,10 @@
 //! Project I/O. Only a native folder picker can grant a root. Neither model
 //! output nor the file viewer is allowed to execute project code.
+mod checkpoints;
 mod context;
 mod files;
+mod git;
+mod scratch;
 mod terminal;
 pub use terminal::stop_all;
 #[cfg(test)]
@@ -36,7 +39,9 @@ pub fn authorize(root: &str) -> Res<()> {
 }
 
 pub fn revoke(root: &str) {
-    ROOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+    if let Some(path) = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(root) {
+        context::clear(&path);
+    }
 }
 
 fn authorized(root: &str) -> Res<PathBuf> {
@@ -244,7 +249,13 @@ fn dispatch(
     output: impl Fn(&str),
 ) -> Res<Value> {
     match op {
-        "ws.context" => context::select(root, data),
+        "ws.context" | "ws.agentSearch" | "ws.agentTree" => context::select(root, data, op),
+        "ws.agentRead" => context::read(root, data),
+        "ws.applyGroup" | "ws.checkpoints" | "ws.inspectGroup" | "ws.undoGroup" => {
+            let _guard = CHANGE.lock().map_err(|_| BUSY)?;
+            checkpoints::call(&mut action_db(dbpath)?, root, op, data)
+        }
+        "ws.git" => git::inspect(root),
         "ws.tree" => files::tree(root, data["path"].as_str().unwrap_or("")),
         "ws.search" => files::search(root, field(data, "query")?),
         "ws.read" => {
@@ -267,7 +278,7 @@ fn dispatch(
             )
             .map_err(failure)?;
             let rowid = db.last_insert_rowid();
-            let result = terminal::run(root, id, job, output);
+            let result = terminal::run(root, id, job, data, output);
             let status = if result.as_ref().is_ok_and(|r| r["ok"] == true) {
                 "ok"
             } else {

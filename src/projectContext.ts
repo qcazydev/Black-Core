@@ -4,14 +4,25 @@ import type { Conversation, Edit, Project, messagesFor } from "./Chat";
 type Messages = ReturnType<typeof messagesFor>;
 export type Snapshot = {
   paths: string[];
-  files: { path: string; text: string; partial: boolean }[];
+  files: {
+    path: string;
+    text: string;
+    partial: boolean;
+    startLine?: number;
+    endLine?: number;
+  }[];
   truncated: boolean;
 };
 
 // Only this receipt is kept with the reply. Never attach the snapshot to chat history.
 export type ContextReceipt = {
   paths: number;
-  files: { path: string; partial: boolean }[];
+  files: {
+    path: string;
+    partial: boolean;
+    startLine?: number;
+    endLine?: number;
+  }[];
   truncated: boolean;
   warning?: string;
 };
@@ -38,7 +49,11 @@ export async function withProjectContext(
   chat: Conversation,
   messages: Messages,
   tools: boolean,
-): Promise<{ messages: Messages; receipt?: ContextReceipt }> {
+): Promise<{
+  messages: Messages;
+  receipt?: ContextReceipt;
+  snapshot?: Snapshot;
+}> {
   if (
     config.provider !== "builtin" ||
     !project ||
@@ -64,6 +79,7 @@ export async function withProjectContext(
     snapshot = await rpc<Snapshot>("ws.context", {
       root: project.root,
       query: user.content,
+      ignore: project.excludes,
       exclude: (user.files ?? []).map((f) => f.name),
       budget,
     });
@@ -97,9 +113,15 @@ export async function withProjectContext(
   };
   return {
     messages: enriched,
+    snapshot,
     receipt: {
       paths: paths.length,
-      files: files.map(({ path, partial }) => ({ path, partial })),
+      files: files.map(({ path, partial, startLine, endLine }) => ({
+        path,
+        partial,
+        startLine,
+        endLine,
+      })),
       truncated,
     },
   };

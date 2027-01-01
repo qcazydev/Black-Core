@@ -57,6 +57,8 @@ Var stage
 Var backup
 Var previous
 Var mutex
+Var verifyOnly
+Var failure
 
 !include "WorkFolders.nsh"
 
@@ -215,34 +217,42 @@ conflict:
 FunctionEnd
 
 !macro MakeDirectory rel
+  StrCpy $failure "Не удалось создать временные каталоги для ${rel}."
   CreateDirectory "$stage\${rel}"
   CreateDirectory "$backup\${rel}"
   IfErrors stage_failed
 !macroend
 !macro PrepareFile source rel dir leaf bytes
+  StrCpy $failure "Не удалось распаковать $stage\${rel}. Проверьте свободное место и доступ к файлу."
   SetOutPath "$stage${dir}"
   IfErrors stage_failed
   !ifndef BC_CHECK
     File "/oname=${leaf}" "${source}"
     IfErrors stage_failed
   !endif
+  StrCpy $failure "Не удалось прочитать распакованный файл $stage\${rel}."
   FileOpen $0 "$stage\${rel}" r
   IfErrors stage_failed
   FileSeek $0 0 END $1
   FileClose $0
+  IfErrors stage_failed
+  StrCpy $failure "Ошибка проверки ${rel}. Ожидалось ${bytes} байт, распаковано $1. Используйте исправленный установщик."
   IntCmp $1 ${bytes} +1 stage_failed stage_failed
 !macroend
 !macro InstallDirectory rel
+  StrCpy $failure "Не удалось создать папку $INSTDIR\${rel}."
   CreateDirectory "$INSTDIR\${rel}"
   IfErrors restore
 !macroend
 !macro KeepOld source rel dir leaf bytes
   ${If} ${FileExists} "$INSTDIR\${rel}"
+    StrCpy $failure "Не удалось сохранить прежний файл $INSTDIR\${rel}. Закройте Black Core и повторите установку."
     Rename "$INSTDIR\${rel}" "$backup\${rel}"
     IfErrors restore
   ${EndIf}
 !macroend
 !macro Publish source rel dir leaf bytes
+  StrCpy $failure "Не удалось установить файл $INSTDIR\${rel}. Проверьте доступ к файлу."
   Rename "$stage\${rel}" "$INSTDIR\${rel}"
   IfErrors rollback
 !macroend
@@ -270,9 +280,23 @@ FunctionEnd
 !macroend
 
 Section "Black Core"
+  ; Exercise the same extraction and size checks as a real install, without
+  ; touching the selected destination, WebView2, shortcuts or registry.
+  StrCpy $verifyOnly 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/VERIFY" $R1
+  IfErrors normal_install
+  StrCpy $verifyOnly 1
+  InitPluginsDir
+  StrCmp $PLUGINSDIR "" cannot_create_root
+  StrCpy $INSTDIR "$PLUGINSDIR\Black Core"
+  Goto prepare
+normal_install:
   Call Preflight
   Call CheckInstallLocation
   Call EnsureWebView
+prepare:
   ClearErrors
   CreateDirectory "$INSTDIR"
   IfErrors cannot_create_root
@@ -281,18 +305,27 @@ Section "Black Core"
   SetOverwrite try
   !insertmacro Directories MakeDirectory
   !insertmacro Payload PrepareFile
+  StrCpy $failure "Не удалось записать $stage\Uninstall.exe."
   WriteUninstaller "$stage\Uninstall.exe"
   IfErrors stage_failed
+  StrCpy $failure "Не удалось открыть папку $INSTDIR."
   SetOutPath "$INSTDIR"
   IfErrors stage_failed
+  ${If} $verifyOnly == 1
+    SetOutPath "$TEMP"
+    SetErrorLevel 0
+    Goto finish
+  ${EndIf}
 
   DetailPrint "Обновление файлов Black Core"
   !insertmacro Directories InstallDirectory
   !insertmacro Managed KeepOld
   !insertmacro Managed Publish
+  StrCpy $failure "Не удалось создать ярлыки Black Core."
   CreateShortcut "${DESKTOP_LINK}" "$INSTDIR\black-core.exe" "" "$INSTDIR\icon.ico"
   CreateShortcut "${MENU_LINK}" "$INSTDIR\black-core.exe" "" "$INSTDIR\icon.ico"
   IfErrors rollback
+  StrCpy $failure "Не удалось зарегистрировать Black Core для текущего пользователя."
   WriteRegStr HKCU "${REG}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${REG}" "DisplayName" "Black Core"
   WriteRegStr HKCU "${REG}" "DisplayVersion" "${BC_VERSION}"
@@ -332,7 +365,8 @@ stage_failed:
     !insertmacro RemoveEmptyDirectories "$INSTDIR"
     RMDir "$INSTDIR"
   ${EndIf}
-  !insertmacro StopWith "Не удалось завершить установку. Проверьте свободное место и доступ к файлам." 8
+  DetailPrint "$failure"
+  !insertmacro StopWith "$failure" 8
 cannot_create_root:
   !insertmacro StopWith "Не удалось создать папку $INSTDIR. Проверьте права на запись и свободное место." 8
 cannot_start:

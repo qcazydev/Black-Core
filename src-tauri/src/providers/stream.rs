@@ -12,6 +12,20 @@ struct PendingTool {
 }
 
 impl PendingTool {
+    fn step(self) -> JsonResult {
+        let v: Value =
+            serde_json::from_str(&self.args).map_err(|_| "Неполный запрос действия агента.")?;
+        let op = field(&v, "op");
+        let arg = v["value"].as_str().ok_or("Нет аргумента инструмента.")?;
+        if !matches!(op, "tree" | "read" | "search" | "test")
+            || arg.len() > 1024
+            || arg.chars().any(char::is_control)
+            || (op != "tree" && arg.trim().is_empty())
+        {
+            return Err("Некорректный запрос инструмента агента.".into());
+        }
+        Ok(json!({"op":op,"value":arg}))
+    }
     fn proposal(self) -> JsonResult {
         if self.name != "propose_edit" {
             return Err("Модель вызвала неизвестный инструмент. Изменения не применены.".into());
@@ -247,27 +261,33 @@ impl Generation {
         if !cancelled && !self.done && !self.finish_reason {
             return Err("Соединение прервалось до завершения генерации.".into());
         }
-        let edits = if cancelled || self.truncated {
-            vec![]
-        } else {
-            self.tools
-                .into_values()
-                .map(PendingTool::proposal)
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let mut steps = Vec::new();
+        let mut edits = Vec::new();
+        if !cancelled && !self.truncated {
+            if self.tools.len() > 12 {
+                return Err("Слишком много действий за один шаг.".into());
+            }
+            for call in self.tools.into_values() {
+                if call.name == "project_step" && data["agent"] == true && data["tools"] == true {
+                    steps.push(call.step()?);
+                } else {
+                    edits.push(call.proposal()?);
+                }
+            }
+        }
         if !cancelled
             && !self.truncated
             // Prefill can end immediately at the model's end-of-turn token.
             && data["continueFinalMessage"] != true
             && self.text.is_empty()
-            && edits.is_empty()
+            && edits.is_empty() && steps.is_empty()
             && self.reasoning.is_empty()
         {
             return Err("Модель завершила генерацию без ответа. Проверьте лимит токенов.".into());
         }
         Ok(
             json!({"text":self.text,"reasoning":self.reasoning,"cancelled":cancelled,
-            "truncated":self.truncated,"edits":edits,"stats":self.stats.finish(data)}),
+            "truncated":self.truncated,"edits":edits,"steps":steps,"stats":self.stats.finish(data)}),
         )
     }
 }
@@ -317,6 +337,37 @@ impl Framer {
     }
 }
 
+// Use the bundled model's own chat template and tokenizer, including tools.
+// Older runtimes can lack these endpoints. In that case the server still
+// enforces its window and we never request more than the loaded context.
+async fn prompt_tokens(server: &Server, body: &Value) -> Option<u64> {
+    let template = server
+        .request(Method::POST, "/../apply-template")
+        .json(body);
+    let rendered = server.json(template).await.ok()?;
+    let prompt = rendered["prompt"].as_str()?;
+    let request = server.request(Method::POST, "/../tokenize").json(&json!({
+        "content":prompt,"add_special":true,"parse_special":true
+    }));
+    Some(server.json(request).await.ok()?["tokens"].as_array()?.len() as u64)
+}
+
+fn limit_output(body: &mut Value, context: u64, used: u64) -> Result<(), String> {
+    let available = context.saturating_sub(used);
+    if available == 0 {
+        return Err(format!("Контекст заполнен. Для запроса нужно {used} токенов, окно модели — {context}. Увеличьте контекст в «Локальных моделях» и перезагрузите модель, сократите вложения или начните новый чат."));
+    }
+    let limit = body["max_tokens"]
+        .as_u64()
+        .unwrap_or(available)
+        .min(available);
+    body["max_tokens"] = limit.into();
+    if let Some(budget) = body["reasoning_budget_tokens"].as_u64() {
+        body["reasoning_budget_tokens"] = budget.min(limit / 2).into();
+    }
+    Ok(())
+}
+
 pub(super) async fn generate(
     server: &Server,
     data: &Value,
@@ -337,9 +388,14 @@ pub(super) async fn generate(
             return Err("У этой модели Ollama нет поддержки инструментов.".into());
         }
     }
-    let req = server
-        .request(Method::POST, &path)
-        .json(&requests::body(provider, data)?);
+    let mut body = requests::body(provider, data)?;
+    if provider == "builtin" {
+        if let Some(context) = data["context"].as_u64().filter(|n| *n > 0) {
+            let used = prompt_tokens(server, &body).await.unwrap_or_default();
+            limit_output(&mut body, context, used)?;
+        }
+    }
+    let req = server.request(Method::POST, &path).json(&body);
     state.stats = Stats::default();
     let mut res = server.send(req).await?;
     if provider == "groq" {
@@ -363,6 +419,48 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_agent_calls() {
+        for (op, allowed) in [
+            ("tree", true),
+            ("read", true),
+            ("search", true),
+            ("test", true),
+            ("shell", false),
+            ("delete", false),
+        ] {
+            let mut gen = Generation {
+                done: true,
+                ..Default::default()
+            };
+            gen.tools.insert(
+                0,
+                PendingTool {
+                    name: "project_step".into(),
+                    args: json!({"op":op,"value":"file"}).to_string(),
+                },
+            );
+            assert_eq!(
+                gen.finish(&json!({"agent":true,"tools":true}), false)
+                    .is_ok(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn local_output_uses_only_remaining_tokens() {
+        let mut b = json!({"max_tokens":100000,"reasoning_budget_tokens":50000});
+        limit_output(&mut b, 8192, 5694).unwrap();
+        assert_eq!(b["max_tokens"], 2498);
+        assert_eq!(b["reasoning_budget_tokens"], 1249);
+        assert!(limit_output(&mut b, 8192, 8192).is_err());
+        assert!(limit_output(&mut b, 8192, 8200).is_err());
+        let mut direct = json!({"max_tokens":100000,"reasoning_budget_tokens":0});
+        limit_output(&mut direct, 131072, 5694).unwrap();
+        assert_eq!(direct["max_tokens"], 100000);
+        assert_eq!(direct["reasoning_budget_tokens"], 0);
+    }
 
     #[test]
     fn already_complete_prefill_may_end_without_more_text() {

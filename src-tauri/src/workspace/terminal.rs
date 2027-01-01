@@ -1,4 +1,4 @@
-use super::{failure, files, Res, BUSY};
+use super::{context, failure, files, scratch::Scratch, Res, BUSY};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -37,17 +37,32 @@ pub(super) fn stop(root: &Path, id: &str) -> Res<Value> {
     Ok(Value::Null)
 }
 
-fn executable(root: &Path, name: &str) -> Res<PathBuf> {
+pub(super) fn executable(root: &Path, name: &str) -> Res<PathBuf> {
     for folder in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
         if !folder.is_absolute() || folder.to_string_lossy().starts_with("\\\\") {
             continue;
         }
-        let Ok(path) = fs::canonicalize(folder.join(name)) else {
+        let Ok(parent) = fs::canonicalize(&folder) else {
             continue;
         };
-        if !path.starts_with(root) && path.is_file() {
-            return Ok(path);
+        let candidate = parent.join(name);
+        let Ok(path) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if parent.starts_with(root) || path.starts_with(root) || !path.is_file() {
+            continue;
         }
+        // Rustup dispatches on argv[0]. A cargo.exe symlink resolved to
+        // rustup.exe must keep the original proxy name at process creation.
+        if name == "cargo.exe"
+            && path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("rustup.exe"))
+        {
+            return Ok(candidate);
+        }
+        return Ok(path);
     }
     Err(format!("В системном пути не найден {name}. Для этой команды нужен установленный инструмент проекта."))
 }
@@ -71,6 +86,8 @@ pub(super) fn prepare(root: &Path, name: &str, offline: bool) -> Res<Task> {
         "python -I -m unittest discover" => ("python.exe", &["-I", "-m", "unittest", "discover"]),
         "npm test" => ("node.exe", &["test"]),
         "npm run build" => ("node.exe", &["run", "build"]),
+        "npm run lint" => ("node.exe", &["run", "lint"]),
+        "cargo clippy --offline" => ("cargo.exe", &["clippy", "--offline"]),
         _ => return Err("Команда не входит в список разрешённых.".into()),
     };
     let bin = executable(root, binary)?;
@@ -223,14 +240,19 @@ fn check_json(root: &Path, cancel: &AtomicBool, output: impl Fn(&str)) -> Res<Va
     Ok(json!({"ok":errors==0,"code":if errors==0 {0} else {1}}))
 }
 
-fn execute(mut cmd: Command, cancel: &AtomicBool, output: impl Fn(&str)) -> Res<Value> {
+pub(super) fn execute(
+    mut cmd: Command,
+    cancel: &AtomicBool,
+    end: Instant,
+    local_read_only: bool,
+    output: impl Fn(&str),
+) -> Res<Value> {
     // Задача уже зарегистрирована. Смена режима до регистрации видна через
     // is_offline, а после регистрации также выставляет флаг отмены.
-    #[cfg(not(test))]
-    if crate::app::is_offline() {
+    if !cfg!(test) && !local_read_only && crate::app::is_offline() {
         return Err("Запуск отменён при переходе в автономный режим.".into());
     }
-    if cancel.load(Ordering::Acquire) {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= end {
         return Err("Запуск отменён.".into());
     }
     let mut child = cmd.spawn().map_err(failure)?;
@@ -250,7 +272,6 @@ fn execute(mut cmd: Command, cancel: &AtomicBool, output: impl Fn(&str)) -> Res<
         capture(err, sender.clone())
     }
     drop(sender);
-    let start = Instant::now();
     let mut total = 0usize;
     let mut append = |text: String| {
         if total >= LOG_LIMIT {
@@ -266,13 +287,13 @@ fn execute(mut cmd: Command, cancel: &AtomicBool, output: impl Fn(&str)) -> Res<
         if let Some(status) = child.try_wait().map_err(failure)? {
             break status;
         }
-        if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(300) {
+        if cancel.load(Ordering::Acquire) || Instant::now() >= end {
             drop(job);
             let _ = child.wait();
             return Err(if cancel.load(Ordering::Acquire) {
                 "Задача остановлена."
             } else {
-                "Превышено время выполнения (5 минут). "
+                "Превышено время выполнения проверки."
             }
             .into());
         }
@@ -291,7 +312,13 @@ fn execute(mut cmd: Command, cancel: &AtomicBool, output: impl Fn(&str)) -> Res<
     Ok(json!({"ok":status.success(),"code":status.code()}))
 }
 
-pub(super) fn run(root: &Path, id: &str, task: Task, output: impl Fn(&str)) -> Res<Value> {
+pub(super) fn run(
+    root: &Path,
+    id: &str,
+    task: Task,
+    input: &Value,
+    output: impl Fn(&str),
+) -> Res<Value> {
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut guard = ACTIVE.lock().map_err(|_| BUSY)?;
@@ -300,10 +327,64 @@ pub(super) fn run(root: &Path, id: &str, task: Task, output: impl Fn(&str)) -> R
         }
         *guard = Some((root.to_owned(), id.to_owned(), cancel.clone()));
     }
-    let result = match task {
-        Task::Json => check_json(root, &cancel, output),
-        Task::External(cmd) => execute(*cmd, &cancel, output),
-    };
+    let result = (|| {
+        let agent = input["agent"] == true;
+        let max_time = match input.get("timeoutMs") {
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("Время проверки истекло.")?
+                .min(300_000),
+            None => 300_000,
+        };
+        let end = Instant::now() + Duration::from_millis(max_time);
+        let temp = if agent {
+            let tmp = Scratch::new(root)?;
+            tmp.copy_project(root, input, &cancel, end)?;
+            Some(tmp)
+        } else {
+            None
+        };
+        let work = temp.as_ref().map(|t| t.path.as_path()).unwrap_or(root);
+        let log = std::cell::RefCell::new(String::new());
+        let push = |s: &str| {
+            if agent {
+                log.borrow_mut().push_str(s);
+            } else {
+                output(s);
+            }
+        };
+        let mut result = match task {
+            Task::Json => check_json(work, &cancel, push),
+            Task::External(mut cmd) => {
+                if agent {
+                    cmd.current_dir(work)
+                        .env("NPM_CONFIG_OFFLINE", "true")
+                        .env("NPM_CONFIG_IGNORE_SCRIPTS", "true")
+                        .env("NPM_CONFIG_AUDIT", "false")
+                        .env("CARGO_NET_OFFLINE", "true")
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("PIP_NO_INDEX", "1");
+                }
+                execute(*cmd, &cancel, end, false, push)
+            }
+        }?;
+        if agent {
+            let mut text = log.into_inner();
+            if context::is_sensitive(&text) {
+                text = "Вывод скрыт из-за возможных секретов.".into();
+            }
+            if text.len() > 16384 {
+                text = format!("…{}", &text[text.ceil_char_boundary(text.len() - 16384)..]);
+            }
+            if result["ok"] != true {
+                text.push_str("\nПроверка запускается в копии разрешённых исходников без node_modules и секретов. Если нужны зависимости, проверьте доверенный проект вручную.\n");
+            }
+            output(&text);
+            result["output"] = text.into();
+        }
+        Ok(result)
+    })();
     *ACTIVE.lock().map_err(|_| BUSY)? = None;
     result
 }

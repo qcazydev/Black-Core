@@ -1,0 +1,76 @@
+.perf {
+  border-block-start: 1px solid var(--line);
+  padding-block: 12px;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.perf summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #ddd;
+  font-weight: 500;
+  list-style: none;
+}
+.perf summary::after {
+  content: "";
+  margin-left: auto;
+  margin-right: 5px;
+  width: 6px;
+  height: 6px;
+  border-right: 1px solid #999;
+  border-bottom: 1px solid #999;
+  transform: rotate(45deg);
+}
+.perf[open] summary::after {
+  transform: rotate(225deg);
+}
+.perf-body,
+.perf-best,
+.perf-row {
+  display: grid;
+  gap: 9px;
+  padding-top: 12px;
+  min-width: 0;
+}
+.perf small {
+  color: #aaa;
+  line-height: 1.55;
+  font-size: 12px;
+}
+.perf .perf-note {
+  color: #edbe83;
+}
+.perf-best {
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid #334239;
+  border-radius: 5px;
+}
+.perf-best strong {
+  color: #95ceb0;
+}
+.perf-best button {
+  justify-self: start;
+}
+.perf-row {
+  border-block-start: 1px solid var(--line);
+  padding-block: 12px;
+}
+.perf-data {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  gap: 7px;
+  font-size: 12px;
+  color: #999;
+  background: #101010;
+  padding: 10px;
+  border-radius: 4px;
+}
+.perf-data b {
+  display: block;
+  font: 12px/1.6 var(--mono);
+  color: #ddd;
+}

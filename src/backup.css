@@ -1,0 +1,161 @@
+.backup-page {
+  max-width: 1100px;
+}
+.bk-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(255px, 31%);
+  gap: clamp(22px, 4vw, 48px);
+  align-items: start;
+  padding: 28px 0;
+}
+.bk-columns h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.bk-columns h3 {
+  font-size: 12px;
+  color: #999;
+  margin: 12px 0 0;
+  font-weight: 500;
+}
+.backup-page small {
+  display: block;
+  color: #999;
+  font-size: 12px;
+  line-height: 1.55;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+.bk-list label,
+.bk-binding,
+.bk-file,
+.bk-warning {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.bk-list label:has(input:enabled),
+.bk-warning {
+  cursor: pointer;
+}
+.bk-list label input,
+.bk-warning input {
+  margin: 0;
+}
+.bk-list label:has(input:disabled) {
+  color: #999;
+}
+.bk-list label span,
+.bk-binding span,
+.bk-file div,
+.bk-warning span {
+  min-width: 0;
+}
+.bk-tail,
+.bk-binding button,
+.bk-file button {
+  margin-left: auto;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 13px;
+}
+.bk-tail {
+  font: 12px var(--mono);
+}
+.bk-warning {
+  color: #f1c179;
+}
+.bk-file {
+  padding: 18px 0;
+  user-select: text;
+}
+.bk-file > svg,
+.bk-saved svg {
+  width: 18px;
+  flex-shrink: 0;
+  color: #91c7a6;
+}
+.bk-subhead,
+.bk-columns section {
+  margin-top: 30px;
+}
+.bk-subhead,
+.bk-summary > div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.bk-summary {
+  position: sticky;
+  top: 24px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  display: grid;
+  gap: 13px;
+  font-size: 13px;
+}
+.bk-summary h2 {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.bk-summary > div > span {
+  color: #bdbdbd;
+}
+.bk-summary > div > strong {
+  font: 13px var(--mono);
+}
+.bk-summary button {
+  justify-content: center;
+  padding-block: 10px;
+}
+.bk-summary .bk-saved {
+  align-items: start;
+  flex-wrap: nowrap;
+  justify-content: start;
+  gap: 8px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.bk-progress {
+  width: min(390px, 90vw);
+  border: 1px solid #343434;
+  border-radius: 6px;
+  background: #121212;
+  color: #eee;
+  padding: 22px;
+}
+.bk-progress::backdrop {
+  background: #000a;
+}
+.bk-progress progress {
+  display: block;
+  width: 100%;
+  margin: 16px 0;
+  accent-color: #ddd;
+  height: 7px;
+}
+@container (max-width:740px) {
+  .bk-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bk-summary {
+    position: static;
+  }
+  .bk-file,
+  .bk-binding,
+  .bk-list label {
+    flex-wrap: wrap;
+  }
+  .bk-list label span:not(.bk-tail) {
+    flex: 1;
+  }
+}

@@ -10,6 +10,9 @@ import {
 import { gib, num, rpc, type LocalModel, type Tuning } from "./api";
 import type { LibraryProps } from "./Library";
 
+// Signed --ctx-size with room for llama.cpp's alignment.
+const maxContext = 2147483392;
+
 const modes = {
   cpu: "Только оперативная память (CPU)",
   gpu: "Только видеопамять (GPU)",
@@ -50,6 +53,8 @@ type Estimate = Resources &
     mixedLayers: number;
     maxGpu: number;
     blocked: boolean;
+    canOverride?: boolean;
+    alternative?: Recommendation;
     ramReserve: number;
     vramReserve: number;
     quant: string;
@@ -60,27 +65,58 @@ type Recommendation = Memory & {
   hardware: Resources;
   profile?: Tuning;
   reduced?: boolean;
+  requested?: number;
+  modelLimit?: number;
+  ramShortfall?: number;
 };
 
 function Advice({
   advice,
+  dismiss,
+  current,
   apply,
   disabled,
 }: {
   advice: Recommendation;
+  dismiss: () => void;
+  current: number;
   apply: (next: Tuning) => void;
   disabled: boolean;
 }) {
   const { hardware: h, profile: cfg } = advice;
   return (
     <section className="advice" aria-live="polite">
-      <strong>Рекомендовано для вашего ПК</strong>
+      <strong>
+        {cfg ? "Рекомендовано для вашего ПК" : "Проверка настроек"}
+      </strong>
       <small>
         {h.cpu || "CPU"} · Ядер {h.cores ?? "—"} · Потоков {h.logical}
         <br />
         {h.gpu || "Нет данных о видеокарте"} ·{" "}
         {h.cuda ? "CUDA доступна" : "CUDA недоступна"}
       </small>
+      {!!advice.ramShortfall && !!advice.requested && (
+        <small>
+          Для окна в{" "}
+          {num(
+            Math.min(advice.requested, advice.modelLimit ?? advice.requested),
+            0,
+          )}{" "}
+          токенов при доступной видеопамяти не хватает примерно{" "}
+          {gib(advice.ramShortfall)} оперативной памяти с учётом системного
+          запаса.
+        </small>
+      )}
+      {advice.reduced && cfg && advice.requested && (
+        <div className="warnbox" role="status">
+          Запрошено {num(advice.requested, 0)} токенов.{" "}
+          {advice.modelLimit && advice.modelLimit < advice.requested
+            ? "Окно больше заявленного в GGUF. "
+            : ""}
+          С учётом доступной памяти предложено {num(cfg.context, 0)}. Чтобы
+          изменить сохранённые настройки, нажмите «Применить рекомендацию».
+        </div>
+      )}
       {cfg ? (
         <>
           <dl>
@@ -115,7 +151,7 @@ function Advice({
             <dt>Контекст · {num(cfg.context, 0)}</dt>
             <dd>
               {advice.reduced
-                ? "Уменьшен, чтобы освободить память."
+                ? "Предлагаем уменьшить окно до этого размера."
                 : "В пределах модели и доступной памяти."}{" "}
               Кэш ≈ {gib(advice.kv)}.
             </dd>
@@ -126,22 +162,29 @@ function Advice({
               {gib(advice.fullRam)}. Чтение с диска может замедлить ответ.
             </small>
           )}
-          <div className="row spread">
-            <small>
-              Оценка RAM ≈ {gib(advice.ram)} · VRAM ≈ {gib(advice.vram)}
-            </small>
-            <button
-              className="primary"
-              disabled={disabled}
-              onClick={() => apply(cfg)}
-            >
-              Применить
-            </button>
-          </div>
+          <small>
+            Оценка RAM ≈ {gib(advice.ram)} · VRAM ≈ {gib(advice.vram)}
+          </small>
         </>
       ) : (
         <div className="warnbox">{advice.warning}</div>
       )}
+      <div className="row">
+        {cfg && (
+          <button
+            className="primary"
+            disabled={disabled}
+            onClick={() => apply(cfg)}
+          >
+            {advice.reduced ? "Применить рекомендацию" : "Применить"}
+          </button>
+        )}
+        <button onClick={dismiss}>
+          {advice.requested === current
+            ? "Оставить мой размер"
+            : "Оставить текущие настройки"}
+        </button>
+      </div>
     </section>
   );
 }
@@ -163,6 +206,8 @@ export default function ModelSettings({
   const [error, setError] = useState("");
   const [advice, setAdvice] = useState<Recommendation>();
   const [checking, setChecking] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+  const [invalidContext, setInvalidContext] = useState<string>();
   const loading = e.state === "loading";
   const busy = p.busy || loading;
   const mode = Object.hasOwn(modes, opt.backend)
@@ -182,15 +227,25 @@ export default function ModelSettings({
       opt.context !== e.profile.context ||
       layers !== e.layers ||
       (opt.threads ?? null) !== (e.profile.threads ?? null));
-  const pending = evaluated !== opt;
+  const pending = evaluated !== opt || invalidContext != null;
+  const suggestion =
+    !pending && !dismissed && !checking
+      ? (advice ?? estimate?.alternative)
+      : undefined;
   const update = (patch: Partial<Tuning>) => {
     setAdvice(undefined);
+    setDismissed(false);
+    if (patch.context !== undefined) setInvalidContext(undefined);
     p.onProfile(model.path, { ...opt, backend: mode, ...patch });
   };
   useEffect(() => {
     let valid = true;
     const calc = () =>
-      rpc<Estimate>("engine.estimate", { path: model.path, ...opt })
+      rpc<Estimate>("engine.estimate", {
+        path: model.path,
+        ...opt,
+        suggestAlternative: true,
+      })
         .then((v) => {
           if (valid) {
             setEstimate(v);
@@ -209,11 +264,16 @@ export default function ModelSettings({
       clearInterval(poll);
     };
   }, [model.path, opt, e.state, e.pid]);
-  async function recommend() {
+  async function recommend(context: number) {
     setChecking(true);
+    setDismissed(false);
+    setAdvice(undefined);
     try {
       setAdvice(
-        await rpc<Recommendation>("engine.recommend", { path: model.path }),
+        await rpc<Recommendation>("engine.recommend", {
+          path: model.path,
+          context,
+        }),
       );
     } catch (reason) {
       p.onError(String(reason));
@@ -237,17 +297,26 @@ export default function ModelSettings({
         min={min}
         max={max}
         placeholder={placeholder}
-        value={opt[prop] ?? ""}
-        onChange={(ev) =>
-          update({
-            [prop]: ev.target.value
-              ? Number(ev.target.value)
-              : prop === "context"
-                ? 0
-                : undefined,
-          })
+        disabled={checking}
+        value={
+          prop === "context"
+            ? (invalidContext ?? opt.context)
+            : (opt[prop] ?? "")
         }
+        onChange={(ev) => {
+          const raw = ev.target.value;
+          const value = Number(raw);
+          if (
+            prop === "context" &&
+            (!Number.isInteger(value) || value < min || value > max)
+          ) {
+            setInvalidContext(raw);
+            return;
+          }
+          update({ [prop]: raw ? value : undefined });
+        }}
         onBlur={() => {
+          if (prop === "context") return;
           const val = opt[prop];
           if (val != null)
             update({ [prop]: Math.min(max, Math.max(min, Math.round(val))) });
@@ -268,12 +337,68 @@ export default function ModelSettings({
             .filter(Boolean)
             .join(" · ")}
         </small>
-        <button disabled={checking || loading} onClick={recommend}>
+        <button
+          disabled={
+            checking ||
+            loading ||
+            invalidContext != null ||
+            !Number.isInteger(opt.context) ||
+            opt.context < 1 ||
+            opt.context > maxContext
+          }
+          onClick={() => recommend(opt.context)}
+        >
           <SlidersHorizontal />
           {checking ? "Проверка…" : "Автоподбор настроек"}
         </button>
       </div>
-      {advice && <Advice advice={advice} disabled={busy} apply={update} />}
+      <div className="windowSetting">
+        {field(
+          "Контекст, токенов",
+          "context",
+          1,
+          maxContext,
+          "4096",
+          "Общее окно для переписки, файлов, рассуждений и ответа. Можно ввести свой размер и отклонить рекомендацию.",
+        )}
+        <div className="windowStatus">
+          {ready && (
+            <span>
+              Сейчас загружено <b>{num(e.context, 0)}</b>
+            </span>
+          )}
+          {!!model.contextMax && (
+            <small>Заявлено в GGUF · {num(model.contextMax, 0)}</small>
+          )}
+          {invalidContext != null && (
+            <small role="alert">
+              Введите целое число от 1 до {num(maxContext, 0)}. Сохранено{" "}
+              {num(opt.context, 0)}.
+            </small>
+          )}
+          {(model.contextMax || 0) >= 100000 && (
+            <button
+              disabled={checking || loading || invalidContext != null}
+              onClick={() => recommend(100000)}
+              title="Рассчитать настройки для 100 000 токенов без перезагрузки модели"
+            >
+              Проверить 100 000
+            </button>
+          )}
+        </div>
+      </div>
+      {suggestion && (
+        <Advice
+          advice={suggestion}
+          current={opt.context}
+          dismiss={() => {
+            setDismissed(true);
+            setAdvice(undefined);
+          }}
+          disabled={busy || checking}
+          apply={update}
+        />
+      )}
       <div className="placement" role="group" aria-label="Режим запуска">
         {(Object.keys(modes) as Tuning["backend"][]).map((b) => (
           <button
@@ -318,14 +443,6 @@ export default function ModelSettings({
       <details className="advanced">
         <summary>Расширенные настройки</summary>
         <div className="fields">
-          {field(
-            "Контекст, токенов",
-            "context",
-            256,
-            model.contextMax || 1048576,
-            "4096",
-            "Длина истории и ответа. Больший контекст требует больше памяти.",
-          )}
           {field(
             "Потоки CPU",
             "threads",
@@ -429,20 +546,43 @@ export default function ModelSettings({
       )}
       <div className="row actions">
         {ready && (
-          <button className="primary" onClick={p.chat}>
+          <button className={changed ? "" : "primary"} onClick={p.chat}>
             В чат
             <ArrowUpRight />
           </button>
         )}
         <button
-          disabled={busy || pending || !estimate || estimate.blocked || !!error}
-          className={ready ? "" : "primary"}
+          disabled={
+            busy ||
+            checking ||
+            pending ||
+            !estimate ||
+            (estimate.blocked && !estimate.canOverride) ||
+            !!error
+          }
+          className={ready && !changed ? "" : "primary"}
           onClick={() => {
+            if (estimate?.canOverride) {
+              const question = [
+                estimate.warning,
+                "Запуск может замедлить компьютер, ухудшить ответы или завершиться ошибкой.",
+                e.state === "ready"
+                  ? "Работающая модель будет выгружена. Чат сохранится."
+                  : "",
+                "Попробовать загрузить модель с вашим размером " +
+                  num(opt.context, 0) +
+                  " токенов?",
+              ]
+                .filter(Boolean)
+                .join("\n\n");
+              if (confirm(question)) p.load(model, opt.context);
+              return;
+            }
             if (
               e.state === "ready" &&
               !confirm(
                 ready
-                  ? "Перезагрузить модель с сохранёнными настройками? Чат сохранится."
+                  ? `Перезагрузить модель с контекстом ${num(opt.context, 0)} токенов? Чат сохранится.`
                   : "Выгрузить текущую модель и загрузить выбранную? Чат сохранится.",
               )
             )
@@ -453,11 +593,15 @@ export default function ModelSettings({
           <Play />
           {loading
             ? "Загрузка…"
-            : ready
-              ? "Перезагрузить"
-              : e.state === "ready"
-                ? "Переключить"
-                : "Загрузить"}
+            : estimate?.canOverride
+              ? ready
+                ? "Перезагрузить с моим размером"
+                : "Загрузить с моим размером"
+              : ready
+                ? "Перезагрузить"
+                : e.state === "ready"
+                  ? "Переключить"
+                  : "Загрузить"}
         </button>
         {(e.state === "ready" || loading) && (
           <button disabled={p.busy} onClick={p.unload}>

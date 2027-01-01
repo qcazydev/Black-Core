@@ -1,6 +1,6 @@
 [package]
 name = "black-core"
-version = "1.0.7"
+version = "1.1.0"
 description = "Black Core"
 edition = "2021"
 default-run = "black-core"
@@ -19,6 +19,8 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 sha2 = "0.10"
 futures-util = "0.3"
+regex = "1"
+ignore = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
 libloading = "0.9"
 rfd = "0.17"

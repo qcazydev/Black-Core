@@ -137,6 +137,7 @@ fn endpoint(provider: &str, user_url: &str) -> Result<(String, bool), String> {
 
 struct Server {
     provider: String,
+    local_context: Option<u64>,
     base: String,
     remote: bool,
     key: String,
@@ -159,10 +160,11 @@ fn check_key(provider: &str, op: &str, key: &str) -> Result<(), String> {
 impl Server {
     fn new(data: &Value, offline: bool, op: &str) -> Result<Self, String> {
         let provider = field(data, "provider");
-        let (address, internal_key) = if provider == "builtin" {
-            crate::engine::connection()?
+        let (address, internal_key, local_context) = if provider == "builtin" {
+            let (url, key, ctx) = crate::engine::connection()?;
+            (url, key, Some(ctx))
         } else {
-            (field(data, "baseUrl").to_owned(), String::new())
+            (field(data, "baseUrl").to_owned(), String::new(), None)
         };
         let (base, remote) = endpoint(provider, &address)?;
         if remote && offline {
@@ -206,6 +208,7 @@ impl Server {
             .map_err(|_| "Не удалось создать защищённое HTTP-подключение.")?;
         Ok(Self {
             provider: provider.into(),
+            local_context,
             base,
             remote,
             key,
@@ -388,6 +391,11 @@ pub async fn call(app: &AppHandle, op: &str, data: Value, offline: bool) -> Json
         let emit = |delta: Value| {
             let _ = app.emit("delta", delta);
         };
+        let mut data = data;
+        if let Some(ctx) = server.local_context {
+            // A saved conversation may have been created with a different window.
+            data["context"] = ctx.into();
+        }
         chat(&server, &data, stop, emit).await
     } else {
         tokio::select! {

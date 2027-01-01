@@ -19,7 +19,7 @@ const MAX_ROWS: usize = 1_000;
 const MAX_SEARCH: usize = 200;
 const MAX_SCAN: usize = 15_000;
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
@@ -84,7 +84,7 @@ pub(super) fn clean(input: &str) -> Res<String> {
     Ok(s)
 }
 
-fn locked_directory(path: &Path) -> Res<File> {
+pub(super) fn locked_directory(path: &Path) -> Res<File> {
     let handle = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -150,7 +150,7 @@ pub(super) fn validate(text: &str) -> Res<()> {
     Ok(())
 }
 
-fn read_locked(path: &Path) -> Res<Option<String>> {
+pub(super) fn regular_file(path: &Path) -> Res<Option<File>> {
     let file = match OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -173,7 +173,14 @@ fn read_locked(path: &Path) -> Res<Option<String>> {
     {
         return Err("Работа со ссылками или подменёнными файлами запрещена.".into());
     }
-    if meta.len() > MAX_FILE {
+    Ok(Some(file))
+}
+
+pub(super) fn read_locked(path: &Path) -> Res<Option<String>> {
+    let Some(file) = regular_file(path)? else {
+        return Ok(None);
+    };
+    if file.metadata().map_err(failure)?.len() > MAX_FILE {
         return Err("Файл больше 1 МиБ.".into());
     }
     let mut text = String::new();
@@ -266,6 +273,21 @@ pub(super) fn list_limited(
     rel: &str,
     remaining: &mut usize,
 ) -> Res<(Vec<FileEntry>, bool)> {
+    let (entries, cut) = scan(root, rel, remaining, false)?;
+    Ok((
+        entries.into_iter().map(|(p, d, n, _)| (p, d, n)).collect(),
+        cut,
+    ))
+}
+
+pub(super) type Scanned = (String, bool, u64, u64);
+
+pub(super) fn scan(
+    root: &Path,
+    rel: &str,
+    remaining: &mut usize,
+    strict: bool,
+) -> Res<(Vec<Scanned>, bool)> {
     let dir = directory(root, rel, false)?.ok_or("Папка не существует.")?;
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -282,8 +304,17 @@ pub(super) fn list_limited(
         if !visible(&name) {
             continue;
         }
-        let Ok(meta) = item.metadata() else { continue };
+        let meta = match item.metadata() {
+            Ok(m) => m,
+            Err(e) if strict => return Err(failure(e)),
+            Err(_) => continue,
+        };
         if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
+            if strict {
+                return Err(format!(
+                    "В проекте обнаружена ссылка или неподдерживаемый объект — {name}."
+                ));
+            }
             continue;
         }
         if entries.len() == MAX_ROWS {
@@ -295,9 +326,9 @@ pub(super) fn list_limited(
         } else {
             format!("{rel}/{name}")
         };
-        entries.push((path, meta.is_dir(), meta.len()));
+        entries.push((path, meta.is_dir(), meta.len(), meta.last_write_time()));
     }
-    entries.sort_by_cached_key(|(name, dir, _)| (!dir, name.to_lowercase()));
+    entries.sort_by_cached_key(|(name, dir, _, _)| (!dir, name.to_lowercase()));
     Ok((entries, truncated))
 }
 

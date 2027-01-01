@@ -49,6 +49,47 @@ pub(crate) fn local_only(path: &std::path::Path) -> Result<(), String> {
 }
 fn pick(app: &AppHandle, kind: &str) -> Result<Value, String> {
     let f = rfd::FileDialog::new();
+    if kind == "skill" {
+        use std::{
+            io::Read,
+            os::windows::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let Some(dir) = f.set_title("Выберите папку с SKILL.md").pick_folder() else {
+            return Ok(Value::Null);
+        };
+        let path = dir.join("SKILL.md");
+        for entry in path.ancestors() {
+            if std::fs::symlink_metadata(entry)
+                .map_err(|_| "Проверьте папку и наличие SKILL.md.")?
+                .file_attributes()
+                & 0x400
+                != 0
+            {
+                return Err("Для навыка выберите обычную папку без ссылок.".into());
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x00200000)
+            .open(&path)
+            .map_err(|_| "Не удалось открыть SKILL.md.")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "Не удалось проверить файл навыка.")?;
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            return Err("Нужен обычный файл SKILL.md.".into());
+        }
+        let mut text = String::new();
+        file.take(65537)
+            .read_to_string(&mut text)
+            .map_err(|_| "Ожидается UTF-8 в SKILL.md.")?;
+        if text.len() > 65536 || text.contains('\0') || text.trim().is_empty() {
+            return Err("Поддерживаются текстовые навыки до 64 КиБ.".into());
+        }
+        return Ok(
+            json!({"text":text,"name":dir.file_name().unwrap_or_default().to_string_lossy()}),
+        );
+    }
     if kind == "attachments" {
         let mut files = vec![];
         let mut size = 0;
@@ -130,6 +171,7 @@ fn save_file(data: Value) -> Result<Value, String> {
 }
 
 fn stop_tasks() {
+    crate::backup::cancel();
     providers::cancel_all();
     engine::cancel_download();
     engine::cancel_web();
@@ -179,6 +221,9 @@ async fn rpc(app: AppHandle, op: String, data: Value) -> Result<Value, String> {
     }
     if op.starts_with("ws.") {
         return workspace::call(&app, &op, data, offline).await;
+    }
+    if op.starts_with("backup.") {
+        return crate::backup::call(app, op, data).await;
     }
     tauri::async_runtime::spawn_blocking(move || {
         let db = app.state::<Store>();

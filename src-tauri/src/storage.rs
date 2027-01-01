@@ -22,7 +22,7 @@ impl Store {
             COMMIT;")?;
         Ok(Self(Mutex::new(db)))
     }
-    fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    pub(crate) fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.0
             .lock()
             .map_err(|_| "Хранилище занято после сбоя".into())

@@ -1,0 +1,279 @@
+/* Compact tools share the chat's type scale and existing graphite surfaces. */
+.knowledge {
+  width: min(920px, 100%);
+  margin: 0 auto;
+  padding: 32px 28px 80px;
+}
+.knowledge header,
+.knowledge > label,
+.knowledgeForm,
+.knowledge > article {
+  margin-bottom: 20px;
+}
+.knowledge > p,
+.knowledge article p,
+.knowledgeEmpty p,
+.summaryReview p,
+.agentTrace p,
+.memoryRead,
+.contextInfo p {
+  line-height: 1.55;
+  color: #aaa;
+  overflow-wrap: anywhere;
+}
+.knowledge > label {
+  display: block;
+  margin: 16px 0;
+}
+.knowledge > article,
+.knowledgeForm {
+  border-block-start: 1px solid #292929;
+  padding: 16px 0;
+}
+.knowledgeForm,
+.memoryEditor[open],
+.knowledgeForm label:not(.row) {
+  display: grid;
+  gap: 12px;
+}
+.knowledgeForm input:not([type="checkbox"]),
+.knowledgeForm textarea,
+.summaryReview textarea,
+.profileFields input {
+  width: 100%;
+}
+.knowledgeEmpty {
+  padding: 56px 10%;
+  text-align: center;
+}
+.knowledgeEmpty svg {
+  width: 26px;
+  height: 26px;
+  margin-bottom: 12px;
+  color: #aaa;
+}
+.knowledge > article .row,
+.knowledge header,
+.groupReview footer {
+  flex-wrap: wrap;
+}
+.knowledge code,
+.knowledge > article summary {
+  overflow-wrap: anywhere;
+}
+.memoryEditor summary,
+.prefs summary,
+.quickProfile summary,
+.agentTrace summary,
+.pointList summary,
+.groupReview summary {
+  cursor: pointer;
+  color: #bbb;
+}
+.memoryEditor[open] {
+  gap: 5px;
+}
+.memoryEditor label,
+.pop .quickProfile label {
+  margin: 0;
+}
+.releaseBtn {
+  width: 100%;
+  margin-bottom: 12px;
+  padding: 10px;
+  gap: 8px;
+}
+.releaseBtn b {
+  margin-left: auto;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.releaseBtn svg,
+.quickProfile svg {
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.pop .quickProfile {
+  margin: 10px 0 16px;
+  padding: 12px 0;
+  border-block: 1px solid #292929;
+}
+.quickProfile .row {
+  align-items: end;
+}
+.quickProfile .row label {
+  flex: 1;
+}
+.quickProfile select,
+.quickProfile input {
+  width: 100%;
+  min-width: 0;
+}
+.quickProfile details,
+.quickProfile small,
+.memoryRead {
+  display: block;
+  margin-top: 8px;
+}
+.quickProfile details,
+.quickProfile small {
+  font-size: 12px;
+}
+.pop .quickProfile button {
+  margin: 0;
+  align-self: end;
+}
+.profileFields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+.assistLine {
+  font-size: 12px;
+  color: #b9b9b9;
+  padding: 5px 0;
+  gap: 8px;
+}
+.assistLine button {
+  font-size: 12px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+.prefs details input[type="number"] {
+  width: 110px;
+}
+.statsScroll {
+  min-height: 0;
+  overflow: auto;
+}
+.statsScroll .facts {
+  padding-bottom: 8px;
+}
+.contextInfo {
+  padding: 8px 18px 24px;
+  font-size: 12px;
+}
+.contextInfo progress {
+  width: 100%;
+  height: 5px;
+  accent-color: #83b79b;
+}
+.contextInfo progress::-webkit-progress-bar {
+  background: #292929;
+}
+.contextInfo progress::-webkit-progress-value {
+  background: #83b79b;
+}
+.agentTrace {
+  margin: 10px 0;
+  border-left: 2px solid #444;
+  padding: 5px 14px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.agentTrace ol {
+  color: #b4b4b4;
+  margin: 8px 0;
+  padding-left: 18px;
+}
+.agentTrace li,
+.agentTrace p {
+  white-space: pre-wrap;
+  line-height: 1.6;
+}
+.agentTrace li::marker {
+  color: #888;
+}
+.groupReview {
+  width: min(940px, 94vw);
+  max-height: 88vh;
+  background: #101010;
+  color: #eee;
+  border: 1px solid #383838;
+  border-radius: 8px;
+  padding: 0;
+  overflow: hidden;
+}
+.groupReview[open] {
+  display: flex;
+  flex-direction: column;
+}
+.groupReview::backdrop {
+  background: #000a;
+}
+.groupReview > header,
+.groupReview > footer {
+  padding: 16px 20px;
+  flex-shrink: 0;
+}
+.groupReview header h2 {
+  margin: 0;
+}
+.groupReview > section {
+  overflow: auto;
+  padding: 0 20px;
+  border-block: 1px solid #282828;
+}
+.groupReview section summary,
+.pointList summary {
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.groupReview section details + details {
+  border-top: 1px solid #292929;
+}
+.groupReview .ws-code {
+  max-height: 42vh;
+  overflow: auto;
+}
+.groupReview label {
+  cursor: pointer;
+}
+.summaryReview {
+  max-width: 740px;
+}
+.summaryReview textarea {
+  margin-bottom: 12px;
+  line-height: 1.6;
+  resize: vertical;
+  max-height: 45vh;
+}
+.pointList {
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
+.pointList article {
+  border-top: 1px solid #292929;
+  padding: 12px 0;
+}
+.pointList pre {
+  max-height: 230px;
+  overflow: auto;
+  background: #0b0b0b;
+  padding: 8px;
+  font-size: 12px;
+}
+.pointList small {
+  color: #aaa;
+}
+@media (max-height: 800px) {
+  .sidebar .nav button {
+    height: 29px;
+    padding-block: 4px;
+  }
+  .sidebar .nav button:last-child {
+    margin-bottom: 5px;
+  }
+}
+@media (max-width: 760px) {
+  .knowledge {
+    padding: 20px 14px;
+  }
+  .knowledge .row {
+    flex-wrap: wrap;
+  }
+  .groupReview > footer small {
+    display: none;
+  }
+}

@@ -26,6 +26,7 @@ export type DownloadState = {
   total: number | null;
 };
 export type LibraryProps = {
+  renderPerformance?: (model: LocalModel) => React.ReactNode;
   models: LocalModel[];
   hardware?: Hardware;
   folders: LibraryFolders;
@@ -38,7 +39,7 @@ export type LibraryProps = {
   download?: DownloadState;
   onProfile: (path: string, d: Tuning) => void;
   select: (path: string) => void;
-  load: (model: LocalModel) => void;
+  load: (model: LocalModel, confirmedContext?: number) => void;
   unload: () => void;
   add: (kind: "model" | "models") => void;
   remove: (m: LocalModel) => void;
@@ -271,6 +272,7 @@ export default function Library(p: LibraryProps) {
               opt={opt}
               ready={ready}
             />
+            {p.renderPerformance?.(model)}
             {!!e.log?.length && (
               <details>
                 <summary>Журнал движка</summary>

@@ -17,24 +17,29 @@ fn schema() -> Value {
     })
 }
 
-fn tools(provider: &str) -> Value {
-    let mut def = json!({"name":TOOL_NAME,"description":DESCRIPTION,"parameters":schema()});
-    match provider {
-        "anthropic" => {
-            json!([{"name":TOOL_NAME,"description":DESCRIPTION,"input_schema":schema()}])
-        }
-        "gemini" => {
+fn tools(provider: &str, agent: bool) -> Value {
+    let mut tools = vec![json!({"name":TOOL_NAME,"description":DESCRIPTION,"parameters":schema()})];
+    if agent {
+        tools.push(json!({"name":"project_step","description":"Действие в текущем проекте. tree — структура, read — текст файла, search — поиск, test — запрос проверки с подтверждением. В value передай путь, запрос, разрешённую команду или пустую строку для tree.",
+            "parameters":{"type":"object","properties":{
+                "op":{"type":"string","enum":["tree","read","search","test"]},
+                "value":{"type":"string"}
+            },"required":["op","value"],"additionalProperties":false}}));
+    }
+    if provider == "gemini" {
+        for def in &mut tools {
             def["parametersJsonSchema"] = def["parameters"].take();
             def.as_object_mut().unwrap().remove("parameters");
-            json!([{"functionDeclarations":[def]}])
         }
-        "openai" => {
-            def["type"] = "function".into();
-            def["strict"] = true.into();
-            json!([def])
-        }
-        _ => json!([{"type":"function","function":def}]),
+        return json!([{"functionDeclarations":tools}]);
     }
+    Value::Array(tools.into_iter().map(|mut def|{
+    match provider {
+        "anthropic" => json!({"name":def["name"],"description":def["description"],"input_schema":def["parameters"]}),
+        "openai" => {def["type"]="function".into();def["strict"]=true.into();def},
+        _ => json!({"type":"function","function":def})
+    }
+    }).collect())
 }
 
 fn image(url: &str) -> Result<(&str, &str), String> {
@@ -315,7 +320,7 @@ pub(super) fn body(provider: &str, data: &Value) -> JsonResult {
         body.as_object_mut().unwrap().extend(options);
     }
     if data["tools"] == true {
-        body["tools"] = tools(provider);
+        body["tools"] = tools(provider, data["agent"] == true);
     }
     Ok(body)
 }

@@ -78,12 +78,13 @@ function Add-PackageFile([string]$Source,[string]$Destination) {
         [void]$folders.Add($dir)
         $dir = [IO.Path]::GetDirectoryName($dir)
     }
-    $payload[$Destination] = @{Path=$Source;Size=(Get-Item -LiteralPath $file).Length}
+    $payload[$Destination] = @{Path=$Source}
 }
 
 Add-PackageFile 'src-tauri\target\release\black-core.exe' 'black-core.exe'
 Add-PackageFile 'src-tauri\icons\icon.ico' 'icon.ico'
 Add-PackageFile 'README.md' 'README.md'
+Add-PackageFile 'CHANGELOG.md' 'CHANGELOG.md'
 foreach ($name in 'mark.svg','native-chat.png','native-library.png','native-import.png','native-comparison.png','native-installed.png') {
     Add-PackageFile "docs\screens\$name" "docs\screens\$name"
 }
@@ -107,49 +108,78 @@ foreach ($dir in 'runtime\cpu','runtime\cuda','runtime\licenses','docs') {
     }
 }
 
-# All install, rollback and uninstall operations use this same compile-time inventory.
-# A user-editable list in the destination is never evaluated by the uninstaller.
-$include = [Collections.Generic.List[string]]::new()
-$include.Add('!define BC_VERSION "'+$version+'"')
-$include.Add('!macro Payload action')
-$total = [long]0
-foreach ($dest in $payload.Keys) {
-    $source = $payload[$dest]
-    $total += $source.Size
-    $parent = [IO.Path]::GetDirectoryName($dest)
-    if ($parent) {$parent = '\' + $parent}
-    $argsLine = '"..\{0}" "{1}" "{2}" "{3}" {4}' -f $source.Path,$dest,$parent,[IO.Path]::GetFileName($dest),$source.Size
-    $include.Add('  !insertmacro ${action} '+$argsLine)
+# Windows denies replacement and in-place edits while these handles are open.
+# Several destinations share a source file. Release every handle on compiler errors.
+$handles = @{}
+function Get-PackageSourceSize([string]$Path) {
+    if (!$handles.ContainsKey($Path)) {
+        $handles[$Path] = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    }
+    return $handles[$Path].Length
 }
-$include.Add('!macroend')
-$include.Add('!macro Managed action')
-$include.Add('  !insertmacro Payload ${action}')
-$include.Add('  !insertmacro ${action} "" "Uninstall.exe" "" "Uninstall.exe" 0')
-$include.Add('!macroend')
-$include.Add('!macro Directories action')
-foreach ($folder in ($folders | Sort-Object Length, {$_})) {
-    $include.Add('  !insertmacro ${action} "'+$folder+'"')
+
+$guard = [IO.File]::Open((Join-Path $work 'build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+    try {
+        if (!$CheckSyntax) { [void](Get-PackageSourceSize $webview) }
+        # All install, rollback and uninstall operations use this same compile-time inventory.
+        # A user-editable list in the destination is never evaluated by the uninstaller.
+        $include = [Collections.Generic.List[string]]::new()
+        $include.Add('!define BC_VERSION "'+$version+'"')
+        $include.Add('!macro Payload action')
+        $total = [long]0
+        foreach ($dest in $payload.Keys) {
+            $source = $payload[$dest]
+            # Compute lengths from the same files that remain read-locked until NSIS exits.
+            $source.Size = Get-PackageSourceSize (Join-Path $root $source.Path)
+            $total += $source.Size
+            $parent = [IO.Path]::GetDirectoryName($dest)
+            if ($parent) {$parent = '\' + $parent}
+            $argsLine = '"..\{0}" "{1}" "{2}" "{3}" {4}' -f $source.Path,$dest,$parent,[IO.Path]::GetFileName($dest),$source.Size
+            $include.Add('  !insertmacro ${action} '+$argsLine)
+        }
+        $include.Add('!macroend')
+        $include.Add('!macro Managed action')
+        $include.Add('  !insertmacro Payload ${action}')
+        $include.Add('  !insertmacro ${action} "" "Uninstall.exe" "" "Uninstall.exe" 0')
+        $include.Add('!macroend')
+        $include.Add('!macro Directories action')
+        foreach ($folder in ($folders | Sort-Object Length, {$_})) {
+            $include.Add('  !insertmacro ${action} "'+$folder+'"')
+        }
+        $include.Add('!macroend')
+        $include.Add('!macro RemoveEmptyDirectories base')
+        foreach ($folder in ($folders | Sort-Object Length, {$_} -Descending)) {
+            $include.Add('  RMDir "${base}\'+$folder+'"')
+        }
+        $include.Add('!macroend')
+        $include.Add('!define BC_SIZE_KB '+[Math]::Ceiling($total/1024))
+        $manifest = Join-Path $work 'manifest.nsh'
+        [IO.File]::WriteAllLines($manifest,$include,[Text.UTF8Encoding]::new($true))
+        $params = @('/V3','/INPUTCHARSET','UTF8')
+        if ($CheckSyntax) {$params += '/DBC_CHECK'}
+        $params += (Join-Path $installer 'BlackCore.nsi')
+        & $compiler @params
+        if ($LASTEXITCODE) {throw "NSIS compilation failed ($LASTEXITCODE)"}
+    } finally {
+        foreach ($handle in $handles.Values) { $handle.Dispose() }
+    }
+    if ($CheckSyntax) {
+        Write-Output 'NSIS syntax verified. No release produced.'
+        return
+    }
+    $output = Join-Path $installer 'BlackCore-Setup-x64.exe'
+    $built = Join-Path $work 'BlackCore-Setup-x64.exe'
+    Assert-ReleaseFile $built
+    # The nonempty build path is also a guard against a missing verification switch.
+    # Run the final executable, including its own CRC and full staged-file checks.
+    $verification = Start-Process -FilePath $built -ArgumentList "/S /VERIFY /D=$work" -WorkingDirectory $work -WindowStyle Hidden -PassThru -Wait
+    if ($verification.ExitCode -ne 0) {
+        throw "Staged installation check failed ($($verification.ExitCode)). Previous installer retained."
+    }
+    Write-Output "Verified extraction and lengths of $($payload.Count) files."
+    [IO.File]::Move($built,$output,$true)
+    Get-FileHash -LiteralPath $output -Algorithm SHA256
+} finally {
+    $guard.Dispose()
 }
-$include.Add('!macroend')
-$include.Add('!macro RemoveEmptyDirectories base')
-foreach ($folder in ($folders | Sort-Object Length, {$_} -Descending)) {
-    $include.Add('  RMDir "${base}\'+$folder+'"')
-}
-$include.Add('!macroend')
-$include.Add('!define BC_SIZE_KB '+[Math]::Ceiling($total/1024))
-$manifest = Join-Path $work 'manifest.nsh'
-[IO.File]::WriteAllLines($manifest,$include,[Text.UTF8Encoding]::new($true))
-$params = @('/V3','/INPUTCHARSET','UTF8')
-if ($CheckSyntax) {$params += '/DBC_CHECK'}
-$params += (Join-Path $installer 'BlackCore.nsi')
-& $compiler @params
-if ($LASTEXITCODE) {throw "NSIS compilation failed ($LASTEXITCODE)"}
-if ($CheckSyntax) {
-    Write-Output 'NSIS syntax verified. No release produced.'
-    return
-}
-$output = Join-Path $installer 'BlackCore-Setup-x64.exe'
-$built = Join-Path $work 'BlackCore-Setup-x64.exe'
-Assert-ReleaseFile $built
-[IO.File]::Move($built,$output,$true)
-Get-FileHash -LiteralPath $output -Algorithm SHA256

@@ -24,7 +24,11 @@ export async function launch(
       ...process.env,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:
         "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port,
-      WEBVIEW2_USER_DATA_FOLDER: path.join(root, ".local/qa-webview"),
+      WEBVIEW2_USER_DATA_FOLDER: path.join(
+        root,
+        ".local/qa-webview",
+        String(process.pid),
+      ),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -62,6 +66,7 @@ export async function launch(
     page.screenshot({ path: path.join(shots, "native-" + name + ".png") });
   const close = async () => {
     await page
+      .locator(".windowBtns")
       .getByTitle("Закрыть", { exact: true })
       .last()
       .click()
